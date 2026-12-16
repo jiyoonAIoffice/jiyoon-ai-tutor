@@ -793,6 +793,7 @@ body.lang-zh .teacher-avatar[data-teacher="xiaomei"] { display: block; }
   transform: translateX(-50%);
   z-index: 50;
   max-width: 90vw;
+  pointer-events: none;
   padding: 11px 16px;
   border-radius: 14px;
   background: rgba(20, 32, 48, 0.96);
