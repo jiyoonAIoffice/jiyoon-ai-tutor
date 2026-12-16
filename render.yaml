@@ -1,0 +1,28 @@
+# Render Blueprint — 지윤 AI 화상 튜터
+# 저장소를 Render에 연결하면 이 파일로 Web Service가 자동 구성됩니다.
+services:
+  - type: web
+    name: jiyoon-ai-tutor
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # 1) Gemini (Google AI Studio 무료 키) — 둘 중 하나만 있으면 수업이 됩니다.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      # 2) Groq 폴백 (무료) — Gemini가 실패하거나 키가 없을 때 사용
+      - key: GROQ_API_KEY
+        sync: false
+      # 3) 가족 전용 PIN (선택). 비워 두면 PIN 없이 열립니다.
+      - key: ACCESS_PIN
+        sync: false
+      - key: TRUST_PROXY
+        value: "1"

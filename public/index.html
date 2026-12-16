@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
+<meta name="theme-color" content="#0d1522" />
+<meta name="description" content="실시간 마이크로 AI 선생님과 영어·중국어 회화 수업을 하는 화상 튜터 웹앱" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="AI 화상 튜터" />
+<title>지윤 AI 화상 튜터 · 영어·중국어</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%23132033'/%3E%3Ctext x='50' y='68' font-size='52' text-anchor='middle'%3E%F0%9F%8E%93%3C/text%3E%3C/svg%3E" />
+<link rel="apple-touch-icon" href="icon-180.png" />
+<link rel="manifest" href="manifest.webmanifest" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div id="app">
+
+  <!-- ============================================================ 로비 -->
+  <section id="lobby" class="screen lobby">
+    <header class="lobby-head">
+      <div class="logo">🎓</div>
+      <div>
+        <h1>AI 화상 튜터</h1>
+        <p class="sub">마이크로 말하면, 선생님이 바로 대답해요</p>
+      </div>
+      <span class="live-badge"><i></i>실시간</span>
+    </header>
+
+    <div class="lobby-body">
+      <!-- 언어 -->
+      <section class="block">
+        <h2 class="block-title">1 · 오늘의 언어</h2>
+        <div class="lang-grid" id="langGrid" role="radiogroup" aria-label="수업 언어">
+          <button class="lang-card is-active" data-lang="en" role="radio" aria-checked="true">
+            <span class="flag">🇺🇸</span>
+            <span class="lang-name">영어</span>
+            <span class="lang-teacher">Miss Lucy</span>
+          </button>
+          <button class="lang-card" data-lang="zh" role="radio" aria-checked="false">
+            <span class="flag">🇨🇳</span>
+            <span class="lang-name">중국어</span>
+            <span class="lang-teacher">小梅老师</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 학생 -->
+      <section class="block">
+        <h2 class="block-title">2 · 누가 수업하나요?</h2>
+        <div class="chip-row" id="profileRow"></div>
+        <div class="name-row">
+          <input id="customName" class="name-input" type="text" maxlength="12" placeholder="다른 이름 직접 입력" autocomplete="off" />
+          <button id="nameApply" class="btn-mini">적용</button>
+        </div>
+      </section>
+
+      <!-- 레벨 -->
+      <section class="block">
+        <h2 class="block-title">3 · 난이도 <span class="block-note" id="levelNote"></span></h2>
+        <div class="level-row" id="levelRow" role="radiogroup" aria-label="난이도"></div>
+      </section>
+
+      <!-- 수업 -->
+      <section class="block">
+        <h2 class="block-title">4 · 오늘의 수업</h2>
+        <div id="lessonList" class="lesson-list"></div>
+      </section>
+
+      <p class="lobby-note">
+        이어폰을 끼면 더 잘 들려요. 마이크 권한을 허용해 주세요.<br />
+        <span class="muted">Chrome · Edge · Safari 최신 버전에서 가장 잘 동작합니다.</span>
+      </p>
+    </div>
+
+    <footer class="lobby-foot">
+      <button id="startBtn" class="btn-start">
+        <span id="startIcon">🎥</span>
+        <span>
+          <strong id="startLabel">수업 시작</strong>
+          <small id="startSub">Miss Lucy · 3단계 · Free Talk</small>
+        </span>
+      </button>
+    </footer>
+  </section>
+
+  <!-- ============================================================ 수업 화면 -->
+  <section id="classroom" class="screen classroom" hidden>
+    <div class="call-top">
+      <div class="teacher-stage" id="teacherStage">
+        <!-- 영어 선생님 Miss Lucy -->
+        <figure class="teacher-avatar" data-teacher="lucy" aria-label="Miss Lucy 선생님">
+          <svg viewBox="0 0 300 340" preserveAspectRatio="xMidYMax slice" role="img" aria-hidden="true">
+            <defs>
+              <linearGradient id="lucyBg" x1="0" y1="0" x2="0.4" y2="1">
+                <stop offset="0" stop-color="#f4f9f0" /><stop offset="1" stop-color="#c4e1d0" />
+              </linearGradient>
+              <linearGradient id="lucySkin" x1="0.25" y1="0" x2="0.75" y2="1">
+                <stop offset="0" stop-color="#fce3ce" /><stop offset="0.55" stop-color="#f4cfb4" /><stop offset="1" stop-color="#e6b492" />
+              </linearGradient>
+              <linearGradient id="lucyHair" x1="0.2" y1="0" x2="0.8" y2="1">
+                <stop offset="0" stop-color="#cd9358" /><stop offset="0.5" stop-color="#ab6f33" /><stop offset="1" stop-color="#7a4a20" />
+              </linearGradient>
+              <linearGradient id="lucyBlazer" x1="0" y1="0" x2="0.7" y2="1">
+                <stop offset="0" stop-color="#41886c" /><stop offset="1" stop-color="#245040" />
+              </linearGradient>
+              <linearGradient id="lucyShirt" x1="0" y1="0" x2="0.4" y2="1">
+                <stop offset="0" stop-color="#ffffff" /><stop offset="1" stop-color="#e7ece6" />
+              </linearGradient>
+              <radialGradient id="lucyGlow" cx="0.5" cy="0.3" r="0.7">
+                <stop offset="0" stop-color="#ffffff" stop-opacity="0.8" /><stop offset="1" stop-color="#ffffff" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+            <rect width="300" height="340" fill="url(#lucyBg)" />
+            <circle cx="150" cy="106" r="128" fill="url(#lucyGlow)" />
+            <!-- 뒤머리 -->
+            <path d="M84 170C82 92 218 92 216 170C216 212 211 240 203 262C201 234 198 210 191 198C176 206 124 206 109 198C102 210 99 234 97 262C89 240 84 212 84 170Z" fill="url(#lucyHair)" />
+            <!-- 목 -->
+            <path d="M135 196H165C167 226 168 250 174 266C162 273 138 273 126 266C132 250 133 226 135 196Z" fill="#e2ab87" />
+            <ellipse cx="150" cy="230" rx="23" ry="7" fill="#c98f6c" opacity="0.22" />
+            <!-- 얼굴 -->
+            <path d="M101 152C101 112 122 95 150 95C178 95 199 112 199 152C199 191 179 225 150 225C121 225 101 191 101 152Z" fill="url(#lucySkin)" />
+            <ellipse cx="102" cy="170" rx="7.5" ry="9.5" fill="#e9b696" />
+            <ellipse cx="198" cy="170" rx="7.5" ry="9.5" fill="#e9b696" />
+            <!-- 흰 블라우스 -->
+            <path d="M110 340C110 290 126 262 150 262C174 262 190 290 190 340Z" fill="url(#lucyShirt)" />
+            <!-- 재킷 (브이넥으로 갈라짐) -->
+            <path d="M20 340C28 290 82 260 130 250L150 302L150 340Z" fill="url(#lucyBlazer)" />
+            <path d="M280 340C272 290 218 260 170 250L150 302L150 340Z" fill="url(#lucyBlazer)" />
+            <path d="M130 250L150 302L150 314L125 258Z" fill="#549a80" opacity="0.45" />
+            <path d="M170 250L150 302L150 314L175 258Z" fill="#549a80" opacity="0.45" />
+            <!-- 앞머리 -->
+            <path d="M103 148C106 110 126 93 150 93C174 93 194 110 197 148C185 127 170 118 150 118C130 118 115 127 103 148Z" fill="url(#lucyHair)" />
+            <path d="M113 133C123 123 138 117 150 117C162 117 177 123 187 133C175 125 162 121 150 121C138 121 125 125 113 133Z" fill="#dda76b" opacity="0.5" />
+            <path d="M104 150C99 186 101 214 108 242C112 250 117 247 115 239C110 212 108 182 111 154Z" fill="#b3763a" opacity="0.85" />
+            <path d="M196 150C201 186 199 214 192 242C188 250 183 247 185 239C190 212 192 182 189 154Z" fill="#b3763a" opacity="0.85" />
+            <!-- 눈썹 -->
+            <path d="M121 143C129 136 140 136 148 142" stroke="#8a5a2b" stroke-width="2.7" stroke-linecap="round" fill="none" />
+            <path d="M179 143C171 136 160 136 152 142" stroke="#8a5a2b" stroke-width="2.7" stroke-linecap="round" fill="none" />
+            <!-- 눈 -->
+            <g class="eye">
+              <ellipse cx="131" cy="163" rx="10" ry="7.4" fill="#fffdfb" />
+              <circle cx="131" cy="163" r="5.8" fill="#4f8163" />
+              <circle cx="131" cy="163" r="2.6" fill="#17241d" />
+              <circle cx="128.7" cy="160.4" r="1.8" fill="#ffffff" opacity="0.92" />
+              <path d="M121 159.5C126 153.5 136 153.5 141 159.5" stroke="#6b4326" stroke-width="2" stroke-linecap="round" fill="none" />
+            </g>
+            <g class="eye">
+              <ellipse cx="169" cy="163" rx="10" ry="7.4" fill="#fffdfb" />
+              <circle cx="169" cy="163" r="5.8" fill="#4f8163" />
+              <circle cx="169" cy="163" r="2.6" fill="#17241d" />
+              <circle cx="166.7" cy="160.4" r="1.8" fill="#ffffff" opacity="0.92" />
+              <path d="M159 159.5C164 153.5 174 153.5 179 159.5" stroke="#6b4326" stroke-width="2" stroke-linecap="round" fill="none" />
+            </g>
+            <!-- 코 · 입 -->
+            <path d="M150 170C147.5 178 147.5 182 152 185" stroke="#d59d80" stroke-width="2.6" stroke-linecap="round" fill="none" />
+            <path d="M137 200C145 209 155 209 163 200C155 206 145 206 137 200Z" fill="#dd8a80" opacity="0.5" />
+            <path d="M137 200C145 209 155 209 163 200" stroke="#c1685f" stroke-width="3.4" stroke-linecap="round" fill="none" />
+            <ellipse cx="117" cy="186" rx="11" ry="6" fill="#f2a48f" opacity="0.3" />
+            <ellipse cx="183" cy="186" rx="11" ry="6" fill="#f2a48f" opacity="0.3" />
+
+          </svg>
+        </figure>
+
+        <!-- 중국어 선생님 小梅老师 -->
+        <figure class="teacher-avatar" data-teacher="xiaomei" aria-label="小梅老师 선생님">
+          <svg viewBox="0 0 300 340" preserveAspectRatio="xMidYMax slice" role="img" aria-hidden="true">
+            <defs>
+              <linearGradient id="meiBg" x1="0" y1="0" x2="0.4" y2="1">
+                <stop offset="0" stop-color="#fdf4f1" /><stop offset="1" stop-color="#f0d6d1" />
+              </linearGradient>
+              <linearGradient id="meiSkin" x1="0.25" y1="0" x2="0.75" y2="1">
+                <stop offset="0" stop-color="#fce6d4" /><stop offset="0.55" stop-color="#f6d2b8" /><stop offset="1" stop-color="#eabf9f" />
+              </linearGradient>
+              <linearGradient id="meiHair" x1="0.2" y1="0" x2="0.8" y2="1">
+                <stop offset="0" stop-color="#3b2b2e" /><stop offset="0.5" stop-color="#241a1d" /><stop offset="1" stop-color="#140f12" />
+              </linearGradient>
+              <linearGradient id="meiTop" x1="0" y1="0" x2="0.7" y2="1">
+                <stop offset="0" stop-color="#eb8a75" /><stop offset="1" stop-color="#c75a49" />
+              </linearGradient>
+              <linearGradient id="meiShirt" x1="0" y1="0" x2="0.4" y2="1">
+                <stop offset="0" stop-color="#fffaf7" /><stop offset="1" stop-color="#f3e7e1" />
+              </linearGradient>
+              <radialGradient id="meiGlow" cx="0.5" cy="0.3" r="0.7">
+                <stop offset="0" stop-color="#ffffff" stop-opacity="0.75" /><stop offset="1" stop-color="#ffffff" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+            <rect width="300" height="340" fill="url(#meiBg)" />
+            <circle cx="150" cy="106" r="128" fill="url(#meiGlow)" />
+            <!-- 긴 생머리 -->
+            <path d="M78 172C76 86 224 86 222 172C222 234 216 282 207 322C205 264 202 216 194 199C178 207 122 207 106 199C98 216 95 264 93 322C84 282 78 234 78 172Z" fill="url(#meiHair)" />
+            <!-- 목 -->
+            <path d="M135 196H165C167 226 168 250 174 266C162 273 138 273 126 266C132 250 133 226 135 196Z" fill="#e5ac8a" />
+            <ellipse cx="150" cy="230" rx="23" ry="7" fill="#c98f6c" opacity="0.22" />
+            <!-- 얼굴 -->
+            <path d="M101 152C101 112 122 95 150 95C178 95 199 112 199 152C199 191 179 225 150 225C121 225 101 191 101 152Z" fill="url(#meiSkin)" />
+            <ellipse cx="102" cy="170" rx="7.5" ry="9.5" fill="#eab493" />
+            <ellipse cx="198" cy="170" rx="7.5" ry="9.5" fill="#eab493" />
+            <!-- 아이보리 이너 -->
+            <path d="M112 340C112 290 128 262 150 262C172 262 188 290 188 340Z" fill="url(#meiShirt)" />
+            <!-- 코랄 블라우스 -->
+            <path d="M20 340C28 290 82 260 130 250L150 302L150 340Z" fill="url(#meiTop)" />
+            <path d="M280 340C272 290 218 260 170 250L150 302L150 340Z" fill="url(#meiTop)" />
+            <path d="M130 250L150 302L150 314L125 258Z" fill="#f0a18d" opacity="0.4" />
+            <path d="M170 250L150 302L150 314L175 258Z" fill="#f0a18d" opacity="0.4" />
+            <!-- 옆으로 넘긴 앞머리 -->
+            <path d="M99 152C102 106 124 90 150 90C178 90 198 108 201 152C194 130 182 120 168 120C154 120 141 129 131 141C123 150 112 152 99 152Z" fill="url(#meiHair)" />
+            <path d="M112 138C124 122 138 114 154 114C166 114 176 118 184 126C172 120 160 117 148 119C135 121 122 128 112 138Z" fill="#4a3739" opacity="0.65" />
+            <path d="M201 152C205 190 203 226 196 258C192 268 187 264 189 255C195 224 197 188 194 158Z" fill="#1d1518" />
+            <path d="M99 152C95 190 97 226 104 258C108 268 113 264 111 255C105 224 103 188 106 158Z" fill="#1d1518" />
+            <!-- 눈썹 -->
+            <path d="M120 143C128 136 139 136 147 142" stroke="#3b2a2a" stroke-width="2.6" stroke-linecap="round" fill="none" />
+            <path d="M180 143C172 136 161 136 153 142" stroke="#3b2a2a" stroke-width="2.6" stroke-linecap="round" fill="none" />
+            <!-- 눈 -->
+            <g class="eye">
+              <ellipse cx="131" cy="163" rx="9.6" ry="7" fill="#fffdfb" />
+              <circle cx="131" cy="163" r="5.6" fill="#5c3a2c" />
+              <circle cx="131" cy="163" r="2.5" fill="#14100f" />
+              <circle cx="128.9" cy="160.6" r="1.7" fill="#ffffff" opacity="0.9" />
+              <path d="M121.5 160.5C126.5 154.8 135.5 154.8 140.5 160.5" stroke="#2a1d1d" stroke-width="2.2" stroke-linecap="round" fill="none" />
+            </g>
+            <g class="eye">
+              <ellipse cx="169" cy="163" rx="9.6" ry="7" fill="#fffdfb" />
+              <circle cx="169" cy="163" r="5.6" fill="#5c3a2c" />
+              <circle cx="169" cy="163" r="2.5" fill="#14100f" />
+              <circle cx="166.9" cy="160.6" r="1.7" fill="#ffffff" opacity="0.9" />
+              <path d="M159.5 160.5C164.5 154.8 173.5 154.8 178.5 160.5" stroke="#2a1d1d" stroke-width="2.2" stroke-linecap="round" fill="none" />
+            </g>
+            <!-- 코 · 입 -->
+            <path d="M150 170C147.8 178 147.8 182 152 185" stroke="#dda486" stroke-width="2.5" stroke-linecap="round" fill="none" />
+            <path d="M138 201C146 208 154 208 162 201C154 206 146 206 138 201Z" fill="#d97a72" opacity="0.55" />
+            <path d="M138 201C146 208 154 208 162 201" stroke="#bf5f57" stroke-width="3.2" stroke-linecap="round" fill="none" />
+            <ellipse cx="117" cy="186" rx="11" ry="6" fill="#f0a08c" opacity="0.26" />
+            <ellipse cx="183" cy="186" rx="11" ry="6" fill="#f0a08c" opacity="0.26" />
+
+          </svg>
+        </figure>
+
+        <div class="stage-shade"></div>
+
+        <div class="stage-top">
+          <button id="endBtn" class="round-btn" aria-label="수업 끝내기">✕</button>
+          <div class="stage-id">
+            <strong id="stageName">Miss Lucy</strong>
+            <span id="stageStatus" class="status"><i class="dot"></i>연결됨</span>
+          </div>
+          <button id="timerChip" class="timer-chip" title="눌러서 일시정지">⏱ <span id="timerText">20:00</span></button>
+        </div>
+
+        <div class="eq" id="eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+
+        <div class="pip" id="pip">
+          <video id="selfVideo" autoplay playsinline muted></video>
+          <div class="pip-off" id="pipOff">📷</div>
+          <button id="camBtn" class="pip-cam" aria-label="내 카메라 켜기">📷</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="board" id="board">
+      <div class="board-head">
+        <span class="lesson-chip" id="lessonChip">Free Talk</span>
+        <span class="level-chip" id="levelChip">3단계</span>
+        <span class="student-chip" id="studentChip">지윤</span>
+      </div>
+      <div class="bubbles" id="bubbles"></div>
+    </div>
+
+    <div class="controls">
+      <div class="caption" id="liveCaption" hidden>
+        <span class="caption-label">🎙 인식 중</span>
+        <span id="captionText"></span>
+      </div>
+      <div class="ctl-note" id="ctlNote" hidden></div>
+      <div class="ctl-main">
+        <button id="micBtn" class="btn-mic" aria-pressed="false">
+          <span class="mic-icon">🎤</span>
+          <span class="mic-label" id="micLabel">말하기</span>
+        </button>
+        <button id="sendBtn" class="btn-send" disabled>전송</button>
+      </div>
+      <div class="ctl-sub">
+        <button id="kbBtn" class="btn-tool" title="키보드로 입력">⌨️<span>입력</span></button>
+        <button id="hintBtn" class="btn-tool" title="힌트 보기">💡<span>힌트</span></button>
+        <button id="slowBtn" class="btn-tool" title="천천히 다시 듣기">🐢<span>0.85x</span></button>
+        <button id="replayBtn" class="btn-tool" title="다시 듣기">🔊<span>다시</span></button>
+      </div>
+      <div class="text-row" id="textRow" hidden>
+        <input id="textInput" type="text" placeholder="영어/중국어로 입력해도 되고, 한국어로 물어봐도 돼요" autocomplete="off" enterkeyhint="send" />
+        <button id="textSend" class="btn-mini">보내기</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ 수업 결과 -->
+  <section id="summary" class="screen summary" hidden>
+    <div class="summary-card">
+      <div class="summary-emoji">🎉</div>
+      <h2 id="summaryTitle">수업 끝!</h2>
+      <p class="summary-sub" id="summarySub"></p>
+      <div class="stars" id="summaryStars"></div>
+      <div class="stat-grid">
+        <div class="stat"><strong id="statTurns">0</strong><span>내가 말한 문장</span></div>
+        <div class="stat"><strong id="statFixes">0</strong><span>고친 표현</span></div>
+        <div class="stat"><strong id="statHints">0</strong><span>힌트 사용</span></div>
+        <div class="stat"><strong id="statTime">0분</strong><span>수업 시간</span></div>
+      </div>
+      <p class="summary-note" id="summaryNote"></p>
+      <div class="summary-btns">
+        <button id="againBtn" class="btn-start">한 번 더</button>
+        <button id="lobbyBtn" class="btn-ghost">다른 수업 고르기</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- PIN 입력 -->
+  <div id="pinModal" class="modal" hidden>
+    <div class="modal-card">
+      <h3>수업 PIN</h3>
+      <p>가족만 쓰는 수업이에요. 4자리를 입력해 주세요.</p>
+      <input id="pinInput" type="tel" inputmode="numeric" maxlength="12" placeholder="••••" autocomplete="one-time-code" />
+      <div class="modal-btns">
+        <button id="pinCancel" class="btn-ghost">취소</button>
+        <button id="pinOk" class="btn-start">들어가기</button>
+      </div>
+      <p class="modal-error" id="pinError" hidden>PIN이 맞지 않아요.</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+</div>
+
+<script src="curriculum.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
