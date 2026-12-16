@@ -23,7 +23,7 @@ const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
 
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || '').trim();
-const DEFAULT_GEMINI_MODEL = GEMINI_MODEL || 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const GROQ_MODEL = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim();
 
 const RAW_PIN = (process.env.ACCESS_PIN || '').trim();
@@ -209,7 +209,7 @@ function withTimeout(ms) {
 
 function geminiModelList() {
   const list = [];
-  for (const m of [GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest']) {
+  for (const m of [GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest']) {
     const model = (m || '').trim();
     if (model && !list.includes(model)) list.push(model);
   }

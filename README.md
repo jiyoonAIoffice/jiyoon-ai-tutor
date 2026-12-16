@@ -35,7 +35,7 @@
 | 이름 | 필수 | 설명 |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | △ | Google AI Studio 무료 키. 가장 먼저 사용 |
-| `GEMINI_MODEL` | ✕ | 기본 `gemini-2.5-flash`. 실패하면 `gemini-2.0-flash` 등으로 자동 재시도 |
+| `GEMINI_MODEL` | ✕ | 기본 `gemini-3.5-flash-lite`. 실패하면 `gemini-3.8-flash` → `gemini-2.5-flash` → `gemini-flash-latest` 순으로 자동 재시도 |
 | `GROQ_API_KEY` | △ | Gemini가 없거나 실패할 때 쓰는 무료 폴백 (`openai/gpt-oss-120b`) |
 | `ACCESS_PIN` | ✕ | 가족 전용 PIN. 비우면 PIN 없이 열림, `off`도 비활성과 같음 |
 | `RATE_LIMIT_MAX` | ✕ | IP당 10분에 허용할 대화 수 (기본 60) |
@@ -117,7 +117,7 @@ node scripts/llm-mock-test.mjs   # Gemini/Groq 연동·JSON 파싱·폴백 (31�
   "correction": "",
   "followUpQuestion": "What did you buy there?",
   "hint": "I bought some fruit and vegetables. (과일과 채소를 샀어요.)",
-  "source": "gemini:gemini-2.5-flash",
+  "source": "gemini:gemini-3.5-flash-lite",
   "degraded": false
 }
 ```
@@ -154,6 +154,6 @@ scripts/llm-mock-test.mjs LLM 연동 계약 테스트 (키 불필요)
 
 - **음성인식**은 Chrome·Edge·Safari(최신)에서 가장 잘 됩니다. 지원하지 않는 브라우저에서는 ⌨️ 입력으로 대체됩니다.
 - **중국어 음성**이 기기에 없으면 소리가 나오지 않을 수 있습니다. 아이폰은 `설정 > 손쉬운 사용 > 콘텐츠 말하기 > 음성`에서 중국어 음성을 내려받으세요.
-- **Gemini 모델이 막힐 때**: 배포 후 `https://<주소>/api/health?probe=1` 을 열어 확인하세요. `2.5-flash`가 "신규 사용자에게 제공되지 않음"으로 나오면 Render 환경변수 `GEMINI_MODEL` 을 `gemini-3.8-flash` 등 계정에서 실제로 열리는 모델로 바꾸면 됩니다. (서버가 `2.5-flash → 2.0-flash → gemini-flash-latest` 순서로 자동 재시도하고, 모두 실패하면 Groq로 넘어갑니다)
+- **Gemini 모델이 막힐 때**: 배포 후 `https://<주소>/api/health?probe=1` 을 열어 확인하세요. 모델이 "신규 사용자에게 제공되지 않음"으로 나오면 Render 환경변수 `GEMINI_MODEL` 을 계정에서 실제로 열리는 모델로 바꾸면 됩니다. (서버가 `gemini-3.5-flash-lite → gemini-3.8-flash → gemini-2.5-flash → gemini-flash-latest` 순서로 자동 재시도하고, 모두 실패하면 Groq로 넘어갑니다)
 - 무료 플랜 서버는 잠들 수 있어 첫 접속이 느립니다.
 - 마이크·카메라는 **HTTPS**(Render 주소)에서만 허용됩니다. `localhost`도 허용됩니다.

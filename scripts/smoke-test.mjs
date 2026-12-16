@@ -96,7 +96,7 @@ async function main() {
   check('health.ok === true', health.ok === true);
   check('키가 없으면 degraded === true', health.degraded === true);
   check('pinRequired === false (ACCESS_PIN 미설정)', health.pinRequired === false);
-  check('기본 Gemini 모델 노출', health.gemini && health.gemini.model === 'gemini-2.5-flash', JSON.stringify(health.gemini));
+  check('기본 Gemini 모델 노출', health.gemini && health.gemini.model === 'gemini-3.5-flash-lite', JSON.stringify(health.gemini));
   check('health 응답에 키 값이 없음', !JSON.stringify(health).includes('AIza'));
 
   const indexRes = await fetch(`${base}/`);
