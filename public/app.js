@@ -633,6 +633,18 @@
     state.lastTeacherText = spoken;
     state.history.push({ role: 'teacher', text: spoken });
 
+    // iOS Safari: 첫 사용자 동작 안에서 음성 잠금을 풀어 둡니다(무음 1회).
+    if (synth) {
+      try {
+        const unlock = new SpeechSynthesisUtterance(' ');
+        unlock.volume = 0;
+        unlock.rate = 1;
+        synth.speak(unlock);
+      } catch (e) {
+        /* 무시 */
+      }
+    }
+
     speak(spoken, {
       rate: 0.9,
       onEnd: () => {
