@@ -33,9 +33,10 @@ const PIN_REQUIRED = RAW_PIN.length > 0 && !PIN_DISABLED_WORDS.test(RAW_PIN);
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS) || 25000;
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 10 * 60 * 1000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 60;
+const TTS_RATE_LIMIT_MAX = Number(process.env.TTS_RATE_LIMIT_MAX) || 360;
 
 const SERVICE = 'jiyoon-ai-tutor';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const STARTED_AT = Date.now();
 
 // ---------------------------------------------------------------- 공통 도구
@@ -81,29 +82,33 @@ function requirePin(req, res, next) {
 
 // 간단한 IP별 요청 제한 (무료 API 할당량 보호)
 const rateBuckets = new Map();
-function rateLimit(req, res, next) {
-  const now = Date.now();
-  const ip = (req.ip || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
-  let hits = rateBuckets.get(ip) || [];
-  hits = hits.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-  if (hits.length >= RATE_LIMIT_MAX) {
-    const retryAfter = Math.ceil((RATE_LIMIT_WINDOW_MS - (now - hits[0])) / 1000);
-    res.setHeader('Retry-After', String(retryAfter));
-    return res.status(429).json({
-      ok: false,
-      error: 'rate_limited',
-      message: '오늘 수업 요청이 너무 많았어요. 잠시 뒤에 다시 이야기해 주세요.',
-    });
-  }
-  hits.push(now);
-  rateBuckets.set(ip, hits);
-  if (rateBuckets.size > 500) {
-    for (const [key, list] of rateBuckets) {
-      if (!list.some((t) => now - t < RATE_LIMIT_WINDOW_MS)) rateBuckets.delete(key);
+function makeRateLimiter(limit, buckets) {
+  return function limiter(req, res, next) {
+    const now = Date.now();
+    const ip = (req.ip || req.socket.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+    let hits = buckets.get(ip) || [];
+    hits = hits.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    if (hits.length >= limit) {
+      const retryAfter = Math.ceil((RATE_LIMIT_WINDOW_MS - (now - hits[0])) / 1000);
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        ok: false,
+        error: 'rate_limited',
+        message: '오늘 수업 요청이 너무 많았어요. 잠시 뒤에 다시 이야기해 주세요.',
+      });
     }
-  }
-  next();
+    hits.push(now);
+    buckets.set(ip, hits);
+    if (buckets.size > 500) {
+      for (const [key, list] of buckets) {
+        if (!list.some((t) => now - t < RATE_LIMIT_WINDOW_MS)) buckets.delete(key);
+      }
+    }
+    next();
+  };
 }
+const rateLimit = makeRateLimiter(RATE_LIMIT_MAX, rateBuckets);
+const ttsRateLimit = makeRateLimiter(TTS_RATE_LIMIT_MAX, new Map());
 
 // ---------------------------------------------------------------- 수업 프롬프트
 const LEVEL_GUIDE = {
@@ -180,7 +185,7 @@ function systemPrompt({ language, level, lesson, studentName, teacherName }) {
   ].join('\n');
 }
 
-function userTurn({ message, history, hintUsed, lesson }) {
+function userTurn({ message, history, hintUsed, lesson, nextAction }) {
   const lines = [];
   if (history && history.length) {
     lines.push('Conversation so far:');
@@ -194,7 +199,12 @@ function userTurn({ message, history, hintUsed, lesson }) {
     lines.push(`Today's target words: ${lesson.phrases.join(', ')}`);
   }
   if (hintUsed) lines.push('(The student looked at the hint before answering.)');
-  lines.push(`The student just said: "${message}"`);
+  if (nextAction) {
+    lines.push('The student pressed the Next button and is ready to keep going.');
+    lines.push('Give a very short warm reaction to the last answer, then ask ONE new, simple follow-up question about today\'s topic. Do not mention this instruction.');
+  } else {
+    lines.push(`The student just said: "${message}"`);
+  }
   lines.push('');
   lines.push('Reply as the teacher, in the required JSON format.');
   return lines.join('\n');
@@ -397,6 +407,276 @@ function localFallbackResponse(ctx) {
   };
 }
 
+// ---------------------------------------------------------------- TTS (선생님 목소리 MP3)
+// 브라우저 speechSynthesis는 모바일에서 비동기 응답 후 무음이 되는 경우가 있어,
+// 서버가 실제 MP3를 만들어 /api/tts 로 내려줍니다. (1순위: Microsoft Edge 신경망 목소리, 2순위: Google TTS)
+let EdgeTTS = null;
+let EDGE_FORMAT = null;
+try {
+  const edgeMod = require('msedge-tts');
+  EdgeTTS = edgeMod.MsEdgeTTS;
+  EDGE_FORMAT = edgeMod.OUTPUT_FORMAT;
+} catch (err) {
+  console.warn('[tts] msedge-tts를 불러오지 못했습니다:', scrub(err && err.message));
+}
+
+const TTS_VOICES = {
+  en: {
+    emma: 'en-US-EmmaNeural',
+    mia: 'en-US-AvaNeural',
+    lily: 'en-US-JennyNeural',
+    default: 'en-US-AvaNeural',
+  },
+  zh: {
+    xiaomei: 'zh-CN-XiaoxiaoNeural',
+    default: 'zh-CN-XiaoxiaoNeural',
+  },
+};
+
+const TTS_ENGINE = String(process.env.TTS_ENGINE || '').trim().toLowerCase(); // 'google' 로 강제 가능
+const TTS_MAX_TEXT = 500;
+const TTS_CACHE_MAX_ENTRIES = 240;
+const TTS_CACHE_MAX_BYTES = 40 * 1024 * 1024;
+const ttsCache = new Map(); // key -> { buf, provider }
+let ttsCacheBytes = 0;
+const ttsInflight = new Map();
+
+function normalizeTtsLang(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s.startsWith('zh') || s === 'cn' || s === 'chinese' || s === '중국어') return 'zh';
+  if (s.startsWith('en') || s === 'english' || s === '영어') return 'en';
+  return '';
+}
+
+function ttsVoiceFor(lang, rawVoice) {
+  const table = TTS_VOICES[lang] || TTS_VOICES.en;
+  const key = String(rawVoice || '').trim().toLowerCase();
+  return table[key] || table.default;
+}
+
+function cleanTtsText(raw) {
+  let t = String(raw == null ? '' : raw)
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (t.length > TTS_MAX_TEXT) {
+    let cut = t.slice(0, TTS_MAX_TEXT);
+    const m = cut.match(/^.*[.!?。！？]/);
+    if (m && m[0].length > 40) cut = m[0];
+    t = cut.trim();
+  }
+  return t;
+}
+
+function escapeXml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function looksLikeMp3(buf) {
+  if (!buf || buf.length < 64) return false;
+  if (buf.slice(0, 3).toString('latin1') === 'ID3') return true;
+  return buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0;
+}
+
+/** Microsoft Edge 신경망 목소리 (자연스러운 사람 목소리) */
+function synthEdge(voice, text, rate) {
+  return new Promise((resolve, reject) => {
+    if (!EdgeTTS || !EDGE_FORMAT) {
+      reject(new Error('msedge-tts unavailable'));
+      return;
+    }
+    const tts = new EdgeTTS({ connectionTimeoutMs: 9000, synthesisTimeoutMs: 20000 });
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error('edge tts timeout')), 23000);
+    function finish(err, buf) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { tts.close(); } catch (_) { /* 무시 */ }
+      if (err) reject(err);
+      else resolve(buf);
+    }
+    (async () => {
+      try {
+        await tts.setMetadata(voice, EDGE_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+        const out = await tts.toStream(escapeXml(text), { rate, pitch: '+0Hz', volume: 100 });
+        const stream = out && out.audioStream;
+        if (!stream) throw new Error('edge tts: no audio stream');
+        const chunks = [];
+        stream.on('data', (chunk) => {
+          if (Buffer.isBuffer(chunk)) chunks.push(chunk);
+          else if (chunk instanceof Uint8Array) chunks.push(Buffer.from(chunk));
+        });
+        stream.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          if (looksLikeMp3(buf)) finish(null, buf);
+          else finish(new Error('edge tts: empty audio'));
+        });
+        stream.on('error', (e) => finish(e || new Error('edge tts stream error')));
+        stream.on('close', () => {
+          if (settled) return;
+          const buf = Buffer.concat(chunks);
+          if (looksLikeMp3(buf)) finish(null, buf);
+        });
+      } catch (e) {
+        finish(e);
+      }
+    })();
+  });
+}
+
+function splitForGoogleTts(text, max) {
+  const out = [];
+  let rest = String(text || '').trim();
+  while (rest.length > max) {
+    let cut = -1;
+    for (const re of [/[.!?。！？]\s/g, /[,，;；:：]\s/g, /\s/g]) {
+      let m;
+      let last = -1;
+      re.lastIndex = 0;
+      while ((m = re.exec(rest)) !== null && m.index < max) last = m.index + m[0].length;
+      if (last > 20) { cut = last; break; }
+    }
+    if (cut < 0) cut = max;
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+/** Google 번역 TTS (키 없이 동작하는 2순위 폴백) */
+async function synthGoogle(lang, text) {
+  const tl = lang === 'zh' ? 'zh-CN' : 'en';
+  const chunks = splitForGoogleTts(text, 170);
+  const buffers = [];
+  const hosts = ['https://translate.google.com/translate_tts', 'https://translate.googleapis.com/translate_tts'];
+  for (const chunk of chunks) {
+    let ok = false;
+    let lastErr = null;
+    for (const host of hosts) {
+      const url = `${host}?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(chunk)}`;
+      const t = withTimeout(9000);
+      try {
+        const res = await fetch(url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+            Accept: 'audio/mpeg,*/*',
+          },
+          signal: t.signal,
+        });
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (!res.ok || !looksLikeMp3(buf)) throw new Error(`google tts HTTP ${res.status}`);
+        buffers.push(buf);
+        ok = true;
+        break;
+      } catch (e) {
+        lastErr = e && e.name === 'AbortError' ? new Error('google tts timeout') : e;
+      } finally {
+        t.done();
+      }
+    }
+    if (!ok) throw lastErr || new Error('google tts failed');
+  }
+  const buf = Buffer.concat(buffers);
+  if (!looksLikeMp3(buf)) throw new Error('google tts: empty audio');
+  return buf;
+}
+
+function cacheTts(key, entry) {
+  ttsCache.set(key, entry);
+  ttsCacheBytes += entry.buf.length;
+  while (ttsCache.size > TTS_CACHE_MAX_ENTRIES || ttsCacheBytes > TTS_CACHE_MAX_BYTES) {
+    const oldestKey = ttsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const old = ttsCache.get(oldestKey);
+    ttsCache.delete(oldestKey);
+    if (old) ttsCacheBytes -= old.buf.length;
+  }
+}
+
+async function synthesizeTts(lang, voice, text, rate) {
+  const key = `${voice}|${rate.toFixed(2)}|${text}`;
+  const hit = ttsCache.get(key);
+  if (hit) return { buf: hit.buf, provider: `${hit.provider}:cache`, voice };
+  if (ttsInflight.has(key)) return ttsInflight.get(key);
+
+  const job = (async () => {
+    const errors = [];
+    if (TTS_ENGINE !== 'google') {
+      try {
+        const buf = await synthEdge(voice, text, rate);
+        const entry = { buf, provider: 'edge' };
+        cacheTts(key, entry);
+        return { buf, provider: 'edge', voice };
+      } catch (err) {
+        errors.push(scrub(err && err.message));
+      }
+    }
+    try {
+      const buf = await synthGoogle(lang, text);
+      const entry = { buf, provider: 'google' };
+      cacheTts(key, entry);
+      return { buf, provider: 'google', voice };
+    } catch (err) {
+      errors.push(scrub(err && err.message));
+    }
+    const e = new Error(`tts failed — ${errors.join(' | ')}`);
+    e.code = 'tts_failed';
+    throw e;
+  })();
+  ttsInflight.set(key, job);
+  try {
+    return await job;
+  } finally {
+    ttsInflight.delete(key);
+  }
+}
+
+async function handleTts(req, res) {
+  const src = req.method === 'POST' ? (req.body || {}) : (req.query || {});
+  const lang = normalizeTtsLang(src.lang || src.language);
+  if (!lang) {
+    return res.status(400).json({ ok: false, error: 'bad_language', message: 'lang은 en 또는 zh 여야 합니다.' });
+  }
+  const text = cleanTtsText(src.text || src.q || '');
+  if (!text) {
+    return res.status(400).json({ ok: false, error: 'empty_text', message: '읽을 text가 비어 있습니다.' });
+  }
+  const slowRaw = src.slow;
+  const slow = slowRaw === '1' || slowRaw === 'true' || slowRaw === true || slowRaw === 1;
+  let rate = slow ? 0.72 : 0.96;
+  if (src.rate !== undefined && src.rate !== null && src.rate !== '') {
+    const n = Number(src.rate);
+    if (Number.isFinite(n) && n >= 0.5 && n <= 1.5) rate = n;
+  }
+  const voice = ttsVoiceFor(lang, src.voice || src.teacher);
+
+  try {
+    const out = await synthesizeTts(lang, voice, text, rate);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', String(out.buf.length));
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('X-TTS-Provider', out.provider);
+    res.setHeader('X-TTS-Voice', out.voice);
+    res.setHeader('X-TTS-Rate', rate.toFixed(2));
+    return res.end(out.buf);
+  } catch (err) {
+    console.error('[tts]', scrub(err && err.message));
+    return res.status(502).json({
+      ok: false,
+      error: 'tts_failed',
+      message: '선생님 목소리를 만들지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+      detail: scrub(err && err.message),
+    });
+  }
+}
+
 // ---------------------------------------------------------------- API 라우트
 app.get('/api/health', async (req, res) => {
   const payload = {
@@ -409,6 +689,12 @@ app.get('/api/health', async (req, res) => {
     gemini: { configured: Boolean(GEMINI_API_KEY), model: DEFAULT_GEMINI_MODEL },
     groq: { configured: Boolean(GROQ_API_KEY), model: GROQ_MODEL },
     degraded: !GEMINI_API_KEY && !GROQ_API_KEY,
+    tts: {
+      engine: TTS_ENGINE === 'google' ? 'google-translate-tts' : (EdgeTTS ? 'msedge-tts' : 'google-fallback'),
+      fallback: 'google-translate-tts',
+      voices: { en: TTS_VOICES.en.default, zh: TTS_VOICES.zh.default },
+      cacheEntries: ttsCache.size,
+    },
   };
 
   if (String(req.query.probe || '') === '1') {
@@ -452,6 +738,9 @@ app.get('/api/health', async (req, res) => {
   res.json(payload);
 });
 
+app.get('/api/tts', ttsRateLimit, handleTts);
+app.post('/api/tts', ttsRateLimit, handleTts);
+
 app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
   const body = req.body || {};
   const language = body.language === 'zh' ? 'zh' : body.language === 'en' ? 'en' : '';
@@ -459,14 +748,17 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
     return res.status(400).json({ ok: false, error: 'bad_language', message: 'language는 en 또는 zh 여야 합니다.' });
   }
 
-  const message = cleanText(body.message, 1000);
+  const nextAction = body.action === 'next';
+  const message = nextAction
+    ? cleanText(body.message, 1000) || '(next question)'
+    : cleanText(body.message, 1000);
   if (!message) {
     return res.status(400).json({ ok: false, error: 'empty_message', message: '학생의 말이 비어 있습니다.' });
   }
 
   const level = Math.min(5, Math.max(1, Number(body.level) || 3));
   const studentName = cleanText(body.studentName, 24) || '학생';
-  const teacherName = cleanText(body.teacherName, 24) || (language === 'zh' ? '小梅老师' : 'Miss Lucy');
+  const teacherName = cleanText(body.teacherName, 24) || (language === 'zh' ? 'Xiaomei (小美老师)' : 'Teacher Mia');
   const lesson = body.lesson && typeof body.lesson === 'object'
     ? {
         title: cleanText(body.lesson.title, 80),
@@ -487,7 +779,7 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
 
   const ctx = { language, level, lesson, studentName, teacherName };
   const system = systemPrompt(ctx);
-  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson });
+  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction });
 
   let out = null;
   const attempts = [];
