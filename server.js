@@ -353,27 +353,6 @@ async function callGroq(system, user, opts) {
   }
 }
 
-async function generateLlmJson(system, user, opts) {
-  const attempts = [];
-  if (GEMINI_API_KEY) {
-    try {
-      const out = await callGemini(system, user, opts);
-      return { out, attempts };
-    } catch (err) {
-      attempts.push(scrub(err.message));
-    }
-  }
-  if (GROQ_API_KEY) {
-    try {
-      const out = await callGroq(system, user, opts);
-      return { out, attempts };
-    } catch (err) {
-      attempts.push(scrub(err.message));
-    }
-  }
-  return { out: null, attempts };
-}
-
 // ---------------------------------------------------------------- 응답 정리
 function extractJson(text) {
   if (!text) return null;
@@ -1322,35 +1301,62 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
   const system = systemPrompt(ctx);
   const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction, missionsDone });
 
-  const { out, attempts } = await generateLlmJson(system, user, { maxOutputTokens: 900, maxTokens: 900 });
+  const attempts = [];
+  const chatOpts = { maxOutputTokens: 900, maxTokens: 900 };
+  let parsed = null;
+  let source = '';
+  let lastRaw = '';
 
-  if (!out) {
-    // 키가 없거나 두 제공자 모두 실패: 수업이 끊기지 않도록 부드러운 기본 응답
+  if (GEMINI_API_KEY) {
+    try {
+      const out = await callGemini(system, user, chatOpts);
+      const p = extractJson(out.text);
+      if (p) {
+        parsed = p;
+        source = out.source;
+      } else {
+        attempts.push('gemini: 응답 JSON을 읽지 못했습니다');
+        lastRaw = out.text;
+      }
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+  if (!parsed && GROQ_API_KEY) {
+    try {
+      const out = await callGroq(system, user, chatOpts);
+      const p = extractJson(out.text);
+      if (p) {
+        parsed = p;
+        source = out.source;
+      } else {
+        attempts.push('groq: 응답 JSON을 읽지 못했습니다');
+        lastRaw = out.text;
+      }
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+
+  if (!parsed) {
+    // 키가 없거나 두 제공자 모두 실패(또는 형식 오류): 수업이 끊기지 않도록 부드러운 기본 응답
     const degraded = localFallbackResponse(ctx);
     return res.json({
       ok: true,
       ...degraded,
       source: 'local-fallback',
       degraded: true,
-      note: attempts.length ? 'AI 연결 실패로 기본 응답을 보냈습니다.' : 'API 키가 설정되지 않아 기본 응답을 보냈습니다.',
+      note: lastRaw
+        ? 'AI 응답 형식을 읽지 못해 기본 응답을 보냈습니다.'
+        : attempts.length
+          ? 'AI 연결 실패로 기본 응답을 보냈습니다.'
+          : 'API 키가 설정되지 않아 기본 응답을 보냈습니다.',
       detail: attempts.join(' | ').slice(0, 300),
+      ...(lastRaw ? { raw: cleanText(lastRaw, 300) } : {}),
     });
   }
 
-  const parsed = extractJson(out.text);
-  if (!parsed) {
-    const degraded = localFallbackResponse(ctx);
-    return res.json({
-      ok: true,
-      ...degraded,
-      source: out.source,
-      degraded: true,
-      note: 'AI 응답 형식을 읽지 못해 기본 응답을 보냈습니다.',
-      raw: cleanText(out.text, 300),
-    });
-  }
-
-  return res.json({ ok: true, ...normalizeResponse(parsed, ctx), source: out.source, degraded: false });
+  return res.json({ ok: true, ...normalizeResponse(parsed, ctx), source, degraded: false });
 });
 
 app.post('/api/report', requirePin, rateLimit, async (req, res) => {
