@@ -1302,7 +1302,8 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
   const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction, missionsDone });
 
   const attempts = [];
-  const chatOpts = { maxOutputTokens: 900, maxTokens: 900 };
+  // reply·hint·paraphrase·korean_note 를 모두 한글로 담아야 해서 여유 있게 잡습니다(부족하면 JSON이 잘려 파싱 실패).
+  const chatOpts = { maxOutputTokens: 2048, maxTokens: 1600 };
   let parsed = null;
   let source = '';
   let lastRaw = '';
