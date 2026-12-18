@@ -1831,3 +1831,16 @@ input { font: inherit; }
 @media (prefers-reduced-motion: reduce) {
   .report-spinner { animation: none; }
 }
+
+/* ---------- v2.0.1 모바일 화상수업 여유 확보 ---------- */
+@media (max-width: 979px) {
+  .teacher-video { height: 27dvh; min-height: 158px; }
+  .hist.fix .pc-hint-tip { display: none; }
+  .share-history { padding-top: 6px; }
+}
+@media (max-width: 420px) {
+  .share-bubble { font-size: 15px; padding: 10px 12px; }
+  .answer-hint { margin-bottom: 5px; }
+  .answer-btns .pill-btn { padding: 12px 4px; }
+  .answer-btns .pill-orange { padding: 13px 4px; }
+}
