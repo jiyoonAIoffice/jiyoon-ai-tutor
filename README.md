@@ -1,7 +1,13 @@
 # 🎓 지윤 AI 화상 튜터 (jiyoon-ai-tutor)
 
 **실제 선생님과 실시간 화상수업하는 느낌의 AI 영어·중국어 화상 회화 웹앱**입니다.
-20분 화상영어 수업을 대신할 수 있도록 실제 웹캠 화상통화 화면처럼 만들었습니다.
+20분 화상영어 수업을 대신할 수 있도록 실제 웹캠 화상통화 화면처럼 만들었습니다. (현재 **v2.0.0**)
+
+- 🔁 **손 안 대는 자동 대화(Hands-free, 기본 ON)**: 선생님이 말을 마치면 마이크가 자동으로 켜지고, 말을 멈추면(무음 1.4초 감지) 녹음을 끝내 **Groq Whisper(`/api/stt`)**로 정확히 받아 적어 이어서 대답합니다. 실패하면 브라우저 음성인식으로 자동 폴백
+- 🎥 **실제 화상통화 느낌**: 말하는 중/듣고 있어요/생각 중... 상태 배지, 말/듣기 글로우 링, 목소리·마이크 음량에 맞춰 움직이는 파형
+- 📝 **실시간 교정 노트(Ringle식)**: 내가 한 말 → 더 자연스러운 원어민 표현 + 한국어 이유 + 🔊 듣기 (데스크톱 오른쪽 패널 / 모바일 탭 드로어)
+- 📘 **오늘의 교재**: Learn → Practice → Apply 핵심 표현(탭하면 🔊) + 말하기 미션 3개(표현을 쓰면 자동 체크)
+- 📊 **수업 후 AI 성적표**: 정확성·유창성·어휘·자연스러움 4영역 점수·레이더 차트, 오늘의 교정 문장, 다음 수업 미션, 뒤집어 보는 **복습 플래시카드** — `localStorage`에 저장되어 홈의 **지난 성적표**에서 다시 볼 수 있음
 
 - 홈: **누가 수업할까요?** 프로필 카드 그리드 — 지윤(A2 성인 회화 · Teacher Mia) · 채영(A1 말하기 중심 · Teacher Emma) · 태영(A1 말하기 중심 · Teacher Lily), 중국어로 바꾸면 Teacher 샤오메이(小美) · 프로필 추가 가능
 - 선생님: 영어 **Teacher Emma / Teacher Mia / Teacher Lily** 🇺🇸, 중국어 **Teacher 샤오메이** 🇨🇳 — 실제 사람 같은 선생님 사진 4장(`public/images/teacher-*.png`)
@@ -41,6 +47,9 @@
 | `RATE_LIMIT_MAX` | ✕ | IP당 10분에 허용할 대화 수 (기본 60) |
 | `TTS_RATE_LIMIT_MAX` | ✕ | IP당 10분에 허용할 TTS 요청 수 (기본 360) |
 | `TTS_ENGINE` | ✕ | 비우면 Edge 신경망 목소리 우선(실패 시 Google 폴백), `google` 로 강제 가능 |
+| `STT_RATE_LIMIT_MAX` | ✕ | IP당 10분에 허용할 음성인식(/api/stt) 요청 수 (기본 240) |
+| `GROQ_STT_MODEL` | ✕ | Groq Whisper 모델 (기본 `whisper-large-v3-turbo`) |
+| `STT_MAX_BYTES` | ✕ | 녹음 최대 크기 바이트 (기본 6MB) |
 | `TRUST_PROXY` | ✕ | Render에서는 `1` 유지 |
 
 ---
@@ -89,8 +98,8 @@ GEMINI_API_KEY=발급받은키 npm start
 ### 검증 스크립트
 
 ```bash
-npm run smoke              # 서버·정적 파일·응답 형식·TTS MP3·선생님 사진·PIN 동작 (46개 확인)
-node scripts/llm-mock-test.mjs   # Gemini/Groq 연동·JSON 파싱·폴백 (31개 확인)
+npm run smoke              # 서버·정적 파일·응답 형식·TTS MP3·STT/성적표 폴백·PIN 동작 (76개 확인)
+node scripts/llm-mock-test.mjs   # Gemini/Groq 연동·paraphrase·mission_hit·/api/report·/api/stt 목업 (69개 확인)
 ```
 
 `/api/health?probe=1` 을 열면 **실제 키가 살아 있는지**까지 확인합니다(키 값은 노출되지 않음).
@@ -123,14 +132,15 @@ GET /api/tts?lang=zh&text=你好&slow=1
   "level": 3,
   "studentName": "지윤",
   "teacherName": "Miss Lucy",
-  "lesson": { "title": "Free Talk", "subtitle": "자유 대화", "phrases": ["weekend"] },
+  "lesson": { "title": "Free Talk", "subtitle": "자유 대화", "phrases": ["weekend"], "missions": [{ "text": "주말에 한 일 말해 보세요", "key": "weekend" }] },
   "history": [{ "role": "teacher", "text": "What did you do today?" }],
   "message": "I went to the market.",
-  "hintUsed": false
+  "hintUsed": false,
+  "missionsDone": []
 }
 ```
 
-응답:
+응답(기존 필드 유지 + v2.0 `paraphrase`, `mission_hit`, `korean_note` 추가):
 
 ```json
 {
@@ -140,10 +150,35 @@ GET /api/tts?lang=zh&text=你好&slow=1
   "correction": "",
   "followUpQuestion": "What did you buy there?",
   "hint": "I bought some fruit and vegetables. (과일과 채소를 샀어요.)",
+  "paraphrase": { "original": "I went to the market.", "natural": "I stopped by the market.", "reason_ko": "원어민은 가볍게 들를 때 stop by를 자주 써요." },
+  "mission_hit": 0,
+  "korean_note": "",
   "source": "gemini:gemini-3.5-flash-lite",
   "degraded": false
 }
 ```
+
+### `POST /api/stt`
+
+고정확도 음성인식(Groq Whisper). `requirePin` 보호 + IP 요청 제한. base64 JSON 또는 raw 오디오 본문을 받습니다.
+
+```json
+{ "audioBase64": "data:audio/webm;base64,...", "mimeType": "audio/webm", "language": "en" }
+```
+
+- 성공: `{ "ok": true, "text": "...", "provider": "groq-whisper" }`
+- `GROQ_API_KEY` 가 없거나 Groq 호출이 실패하면 200 `{ "ok": false, "fallback": true }` → 프론트가 브라우저 `SpeechRecognition` 으로 자동 폴백
+- 최대 오디오 6MB, 빈 오디오 400, 초과 413
+
+### `POST /api/report`
+
+수업 후 4영역 AI 성적표. `requirePin` 보호 + IP 요청 제한.
+
+```json
+{ "language": "en", "level": 3, "studentName": "지윤", "lesson": { "title": "...", "phrases": [], "missions": [], "steps": {} }, "history": [], "durationSec": 640 }
+```
+
+응답: `scores { accuracy, fluency, vocabulary, naturalness, overall }` (0-100), `summary_ko`, `corrections` (최대 5개 `{said, better, reason_ko}`), `key_expressions` (3-4개 `{expr, meaning_ko, example}`), `next_mission_ko`. Gemini → Groq 순으로 시도하고, 둘 다 실패하거나 대화가 아주 짧으면 결정적 휴리스틱 성적표(`source: "heuristic-fallback"`, `degraded: true`)로 절대 깨지지 않습니다.
 
 ### `GET /api/health`
 
@@ -154,7 +189,7 @@ GET /api/tts?lang=zh&text=你好&slow=1
 ## 5. 파일 구조
 
 ```
-server.js                 Express 서버 · /api/chat · /api/tts(MP3) · /api/health · PIN · 요청 제한
+server.js                 Express 서버 · /api/chat · /api/tts(MP3) · /api/stt(Groq Whisper) · /api/report · /api/health · PIN · 요청 제한
 public/index.html         홈(프로필 카드 그리드) + 화상수업 화면(화상 프레임, 공유 말풍선, 통화 툴바)
 public/app.js             화면 전환 · MP3 오디오 재생(<audio> 잠금 해제) · 음성인식 · 타이머 · 카메라 · 학습 기록
 public/curriculum.js      선생님 4명(사진·음성) · 프로필 · 레벨 · 레슨 24개

@@ -34,9 +34,12 @@ const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS) || 25000;
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 10 * 60 * 1000;
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 60;
 const TTS_RATE_LIMIT_MAX = Number(process.env.TTS_RATE_LIMIT_MAX) || 360;
+const STT_RATE_LIMIT_MAX = Number(process.env.STT_RATE_LIMIT_MAX) || 240;
+const STT_MODEL = (process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo').trim();
+const STT_MAX_BYTES = Number(process.env.STT_MAX_BYTES) || 6 * 1024 * 1024;
 
 const SERVICE = 'jiyoon-ai-tutor';
-const VERSION = '1.1.0';
+const VERSION = '2.0.0';
 const STARTED_AT = Date.now();
 
 // ---------------------------------------------------------------- 공통 도구
@@ -50,6 +53,9 @@ app.use((req, res, next) => {
   }
   next();
 });
+// /api/stt 만 최대 6MB 오디오(base64 JSON 약 8MB)를 받을 수 있게 먼저 파서를 붙입니다.
+app.use('/api/stt', express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '6mb' }));
+app.use('/api/stt', express.json({ limit: '8mb' }));
 app.use(express.json({ limit: '64kb' }));
 
 /** 오류 메시지에서 키로 보일 수 있는 문자열은 지웁니다. */
@@ -109,6 +115,7 @@ function makeRateLimiter(limit, buckets) {
 }
 const rateLimit = makeRateLimiter(RATE_LIMIT_MAX, rateBuckets);
 const ttsRateLimit = makeRateLimiter(TTS_RATE_LIMIT_MAX, new Map());
+const sttRateLimit = makeRateLimiter(STT_RATE_LIMIT_MAX, new Map());
 
 // ---------------------------------------------------------------- 수업 프롬프트
 const LEVEL_GUIDE = {
@@ -144,7 +151,8 @@ const LEVEL_GUIDE = {
   },
 };
 
-function systemPrompt({ language, level, lesson, studentName, teacherName }) {
+function systemPrompt({ language, level, lesson, studentName, teacherName, missionsDone }) {
+  const done_missions = missionsDone;
   const isZh = language === 'zh';
   const target = isZh ? 'Mandarin Chinese (简体中文, Simplified characters)' : 'American English';
   const guide = LEVEL_GUIDE[level] || LEVEL_GUIDE[3];
@@ -154,6 +162,12 @@ function systemPrompt({ language, level, lesson, studentName, teacherName }) {
     ? lesson.phrases.join(', ')
     : '(free choice)';
   const location = isZh ? 'Beijing' : 'Seattle';
+  const missions = lesson && Array.isArray(lesson.missions) ? lesson.missions : [];
+  const missionLines = missions.length
+    ? missions.map((m, i) => `${i + 1}. ${m.text}${m.key ? ` (target expression: "${m.key}")` : ''}`).join(' ; ')
+    : '(none — return 0 for mission_hit)';
+  const doneList = Array.isArray(done_missions) ? done_missions : [];
+  // doneList 는 호출부에서 ctx.missionsDone 으로 넘겨받습니다.
 
   return [
     `You are ${teacherName}, a warm and cheerful ${target} conversation tutor. You are on a live video call with your student ${studentName} (a Korean learner).`,
@@ -179,13 +193,27 @@ function systemPrompt({ language, level, lesson, studentName, teacherName }) {
     `  "correction": "one corrected sentence in ${target} (quote the student's idea, fixed). Empty string \\"\\" if the student's sentence was fine or was only a word.",`,
     `  "followUpQuestion": "the follow-up question alone, in ${target}.",`,
     `  "hint": "one example answer the student could adapt, in ${target}${isZh ? ', followed by pinyin in parentheses' : ''}, then a short Korean meaning in parentheses. Example: ${isZh ? '"我昨天和朋友一起打篮球。(wǒ zuótiān hé péngyou yìqǐ dǎ lánqiú. / 어제 친구와 같이 농구했어요.)"' : '"I played soccer with my friends yesterday. (어제 친구들과 축구를 했어요.)"'}"`,
+    `  "paraphrase": null or {"original": "the student's exact sentence", "natural": "a more native way to say the same idea in ${target}", "reason_ko": "short Korean reason why it sounds more natural"},`,
+    `  "mission_hit": 0,`,
+    `  "korean_note": "optional very short Korean tip for the student (can be empty string)"`,
     `}`,
     ``,
     `The hint is shown only if the student presses a hint button, so it must be a natural answer to YOUR follow-up question.`,
+    ``,
+    `REAL-TIME PARAPHRASE (very important):`,
+    `- Even when the student's grammar is fine, if a more native, natural, or concise phrasing exists, fill "paraphrase" with { original, natural, reason_ko }. Example: student says "I go to school by bus every day" (fine but plain) → natural "I take the bus to school every day" with a short Korean reason like "원어민은 버스를 'take'한다고 자주 말해요.".`,
+    `- The natural version must keep the student's own meaning, fit their level, and be something they could say on this call.`,
+    `- If the student's sentence is already fully natural, or the student only said one word or a greeting, or the text is too garbled, set "paraphrase": null.`,
+    `- When you correct a real error, you may put the corrected sentence in both "correction" and "paraphrase.natural".`,
+    ``,
+    `SPEAKING MISSIONS:`,
+    `- Today's missions: ${missionLines}`,
+    `- If the student just naturally used a mission's target expression (or clearly completed that mission) in THIS turn, return the 1-based mission number in "mission_hit" (1, 2 or 3). Otherwise return 0.${doneList.length ? ` Already completed missions (do not give them again): ${doneList.join(', ')}.` : ''}`,
+    `- If the student wrote something in Korean or asked for help, still return 0.`,
   ].join('\n');
 }
 
-function userTurn({ message, history, hintUsed, lesson, nextAction }) {
+function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone }) {
   const lines = [];
   if (history && history.length) {
     lines.push('Conversation so far:');
@@ -199,6 +227,7 @@ function userTurn({ message, history, hintUsed, lesson, nextAction }) {
     lines.push(`Today's target words: ${lesson.phrases.join(', ')}`);
   }
   if (hintUsed) lines.push('(The student looked at the hint before answering.)');
+  if (Array.isArray(missionsDone) && missionsDone.length) lines.push(`Missions already completed: ${missionsDone.join(', ')}`);
   if (nextAction) {
     lines.push('The student pressed the Next button and is ready to keep going.');
     lines.push('Give a very short warm reaction to the last answer, then ask ONE new, simple follow-up question about today\'s topic. Do not mention this instruction.');
@@ -226,14 +255,15 @@ function geminiModelList() {
   return list;
 }
 
-async function callGemini(system, user) {
+async function callGemini(system, user, opts) {
+  const o = opts || {};
   const body = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
     generationConfig: {
-      temperature: 0.75,
+      temperature: typeof o.temperature === 'number' ? o.temperature : 0.75,
       topP: 0.95,
-      maxOutputTokens: 512,
+      maxOutputTokens: o.maxOutputTokens || 512,
       responseMimeType: 'application/json',
     },
     safetySettings: [
@@ -280,7 +310,8 @@ async function callGemini(system, user) {
   throw err;
 }
 
-async function callGroq(system, user) {
+async function callGroq(system, user, opts) {
+  const o = opts || {};
   const t = withTimeout(UPSTREAM_TIMEOUT_MS);
   try {
     const send = async (withJsonMode) => {
@@ -290,8 +321,8 @@ async function callGroq(system, user) {
           { role: 'system', content: system },
           { role: 'user', content: user },
         ],
-        temperature: 0.75,
-        max_tokens: 500,
+        temperature: typeof o.temperature === 'number' ? o.temperature : 0.75,
+        max_tokens: o.maxTokens || 500,
       };
       if (withJsonMode) payload.response_format = { type: 'json_object' };
       const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -320,6 +351,27 @@ async function callGroq(system, user) {
   } finally {
     t.done();
   }
+}
+
+async function generateLlmJson(system, user, opts) {
+  const attempts = [];
+  if (GEMINI_API_KEY) {
+    try {
+      const out = await callGemini(system, user, opts);
+      return { out, attempts };
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+  if (GROQ_API_KEY) {
+    try {
+      const out = await callGroq(system, user, opts);
+      return { out, attempts };
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+  return { out: null, attempts };
 }
 
 // ---------------------------------------------------------------- 응답 정리
@@ -372,6 +424,110 @@ const LOCAL_FALLBACK = {
   },
 };
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function missionList(lesson) {
+  const out = [];
+  if (lesson && Array.isArray(lesson.missions)) {
+    for (const m of lesson.missions) {
+      if (m && m.text) out.push({ text: m.text, key: m.key || '' });
+    }
+  }
+  return out.slice(0, 3);
+}
+
+function sanitizeMissions(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 3)
+    .map((m) => {
+      if (typeof m === 'string') return { text: cleanText(m, 140), key: '' };
+      if (m && typeof m === 'object') {
+        return { text: cleanText(m.text || m.ko || m.label, 140), key: cleanText(m.key || m.phrase || '', 40) };
+      }
+      return null;
+    })
+    .filter((m) => m && m.text);
+}
+
+function sanitizeSteps(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  let any = false;
+  for (const k of ['learn', 'practice', 'apply']) {
+    const arr = Array.isArray(raw[k]) ? raw[k].slice(0, 4) : [];
+    out[k] = arr
+      .map((it) => {
+        if (typeof it === 'string') return { text: cleanText(it, 120), ko: '' };
+        if (it && typeof it === 'object') {
+          return { text: cleanText(it.text || it.expr || it.phrase, 120), ko: cleanText(it.ko || it.meaning_ko, 120) };
+        }
+        return null;
+      })
+      .filter((it) => it && it.text);
+    if (out[k].length) any = true;
+  }
+  return any ? out : null;
+}
+
+function normalizeMissionHit(raw, missionCount) {
+  let n = 0;
+  if (typeof raw === 'number' && Number.isFinite(raw)) n = Math.round(raw);
+  else if (typeof raw === 'string') n = parseInt(raw, 10);
+  else if (raw === true) n = 1;
+  else if (raw && typeof raw === 'object') {
+    const v = raw.index !== undefined ? raw.index : raw.mission;
+    if (typeof v === 'number' || typeof v === 'string') n = parseInt(v, 10);
+    else if (raw.hit === true) n = 1;
+  }
+  if (!Number.isFinite(n) || n < 1 || n > missionCount) return 0;
+  return n;
+}
+
+function normalizeParaphrase(raw, fallbackOriginal) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const natural = cleanText(raw, 300);
+    if (!natural || natural === '""') return null;
+    return { original: cleanText(fallbackOriginal, 300), natural, reason_ko: '' };
+  }
+  if (typeof raw !== 'object') return null;
+  const natural = cleanText(raw.natural || raw.better || raw.suggestion, 300);
+  if (!natural || natural === '""') return null;
+  const original = cleanText(raw.original || raw.said || fallbackOriginal, 300);
+  const reason = cleanText(raw.reason_ko || raw.reason || raw.why_ko, 220);
+  return { original, natural, reason_ko: reason };
+}
+
+/** 학생이 방금 한 말에서 오늘의 미션 표현을 썼는지 로컬에서도 확인합니다. */
+function matchMissionKey(message, missions, done) {
+  const text = String(message || '').toLowerCase();
+  if (!text) return 0;
+  const doneSet = Array.isArray(done) ? done : [];
+  for (let i = 0; i < missions.length; i += 1) {
+    const idx = i + 1;
+    if (doneSet.includes(idx)) continue;
+    let keys = [];
+    if (missions[i].key) keys = [missions[i].key];
+    else {
+      const m = String(missions[i].text || '').match(/["“'‘]([^"”'’]+)["”'’]/g) || [];
+      keys = m.map((s) => s.slice(1, -1));
+    }
+    for (let k of keys) {
+      k = String(k || '').trim().toLowerCase();
+      if (!k) continue;
+      if (/[\u4e00-\u9fff]/.test(k)) {
+        if (text.includes(k)) return idx;
+      } else if (new RegExp(`(^|[^a-z])${escapeRegExp(k)}([^a-z]|$)`, 'i').test(text)) {
+        return idx;
+      }
+    }
+  }
+  return 0;
+}
+
 function normalizeResponse(parsed, ctx) {
   const lang = ctx.language === 'zh' ? 'zh' : 'en';
   const fb = LOCAL_FALLBACK[lang];
@@ -385,6 +541,17 @@ function normalizeResponse(parsed, ctx) {
     reply = [praise, correction, followUp].filter(Boolean).join(' ').trim();
   }
   const hint = cleanText(parsed && (parsed.hint || parsed.example), 400);
+  const paraphrase = normalizeParaphrase(parsed && parsed.paraphrase, ctx.message);
+  const missions = missionList(ctx.lesson);
+  const done = Array.isArray(ctx.missionsDone) ? ctx.missionsDone : [];
+  let missionHit = normalizeMissionHit(
+    parsed && (parsed.mission_hit !== undefined ? parsed.mission_hit : parsed.missionHit),
+    missions.length
+  );
+  if (missionHit && done.includes(missionHit)) missionHit = 0;
+  if (!missionHit && ctx.message && ctx.message !== '(next question)') {
+    missionHit = matchMissionKey(ctx.message, missions, done);
+  }
 
   return {
     reply: reply || pick(fb.reply),
@@ -392,18 +559,291 @@ function normalizeResponse(parsed, ctx) {
     correction: correction && correction !== '""' ? correction : '',
     followUpQuestion: followUp,
     hint: hint || fb.hint[0],
+    paraphrase,
+    mission_hit: missionHit,
+    korean_note: cleanText(parsed && parsed.korean_note, 240),
   };
 }
 
 function localFallbackResponse(ctx) {
   const fb = LOCAL_FALLBACK[ctx.language === 'zh' ? 'zh' : 'en'];
   const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  const missions = missionList(ctx.lesson);
+  const done = Array.isArray(ctx.missionsDone) ? ctx.missionsDone : [];
   return {
     reply: pick(fb.reply),
     praise: pick(fb.praise),
     correction: '',
     followUpQuestion: '',
     hint: fb.hint[0],
+    paraphrase: null,
+    mission_hit: matchMissionKey(ctx.message, missions, done),
+    korean_note: '',
+  };
+}
+
+// ---------------------------------------------------------------- 수업 후 성적표
+function clampScoreValue(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function wordCount(text, isZh) {
+  const s = String(text || '').trim();
+  if (!s) return 0;
+  if (isZh) {
+    const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latin = (s.replace(/[\u4e00-\u9fff]/g, ' ').match(/[A-Za-z0-9']+/g) || []).length;
+    return cjk + latin;
+  }
+  return (s.match(/[A-Za-z0-9']+/g) || []).length;
+}
+
+function genericKeys(language) {
+  if (language === 'zh') {
+    return [
+      { expr: '请再说一遍。', meaning_ko: '다시 한 번 말해 주세요.', example: '对不起，请再说一遍。' },
+      { expr: '我觉得很有意思。', meaning_ko: '재미있다고 생각해요.', example: '我觉得这次旅行很有意思。' },
+      { expr: '你今天过得怎么样？', meaning_ko: '오늘 하루 어땠어요?', example: '好久不见，你今天过得怎么样？' },
+    ];
+  }
+  return [
+    { expr: 'Can you say that again?', meaning_ko: '다시 한 번 말씀해 주시겠어요?', example: 'Sorry, can you say that again?' },
+    { expr: 'That sounds great!', meaning_ko: '정말 좋네요!', example: 'You went to the beach? That sounds great!' },
+    { expr: 'How was your day?', meaning_ko: '오늘 하루 어땠어요?', example: 'Hi! How was your day today?' },
+  ];
+}
+
+function lessonKeyExpressions(lesson) {
+  const out = [];
+  const push = (expr, meaning, example) => {
+    const e = cleanText(expr, 80);
+    if (!e) return;
+    if (out.some((x) => x.expr.toLowerCase() === e.toLowerCase())) return;
+    out.push({ expr: e, meaning_ko: cleanText(meaning, 120), example: cleanText(example, 200) });
+  };
+  const steps = lesson && lesson.steps;
+  if (steps) {
+    for (const k of ['learn', 'practice', 'apply']) {
+      for (const it of Array.isArray(steps[k]) ? steps[k] : []) push(it.text, it.ko, '');
+    }
+  }
+  if (lesson && Array.isArray(lesson.phrases)) {
+    for (const p of lesson.phrases) push(p, '', '');
+  }
+  return out.slice(0, 4);
+}
+
+function fillKeyExpressions(list, ctx) {
+  const out = [];
+  const push = (item) => {
+    const expr = cleanText(item && item.expr, 100);
+    if (!expr) return;
+    if (out.some((x) => x.expr.toLowerCase() === expr.toLowerCase())) return;
+    out.push({
+      expr,
+      meaning_ko: cleanText(item.meaning_ko, 160),
+      example: cleanText(item.example, 240),
+    });
+  };
+  for (const it of Array.isArray(list) ? list : []) {
+    push(it);
+    if (out.length >= 4) break;
+  }
+  if (out.length < 3) {
+    for (const it of lessonKeyExpressions(ctx.lesson)) {
+      push(it);
+      if (out.length >= 4) break;
+    }
+  }
+  if (out.length < 3) {
+    for (const it of genericKeys(ctx.language)) {
+      push(it);
+      if (out.length >= 3) break;
+    }
+  }
+  return out.slice(0, 4);
+}
+
+/** 두 LLM 모두 실패했거나 대화가 아주 짧을 때 쓰는 결정적(항상 같은 입력→같은 결과) 성적표 */
+function heuristicReport(ctx) {
+  const isZh = ctx.language === 'zh';
+  const history = Array.isArray(ctx.history) ? ctx.history : [];
+  const studentTurns = history.filter((h) => h && h.role === 'student' && h.text);
+  const turns = studentTurns.length;
+  const durationSec = Math.max(0, Math.min(7200, Number(ctx.durationSec) || 0));
+  const texts = studentTurns.map((h) => String(h.text));
+  const allText = texts.join(' ');
+  const lowerAll = allText.toLowerCase();
+  const totalWords = texts.reduce((sum, t) => sum + wordCount(t, isZh), 0);
+  const avgWords = turns ? totalWords / turns : 0;
+  const tokenRe = isZh ? /[\u4e00-\u9fff]|[A-Za-z0-9']+/g : /[a-z0-9']+/g;
+  const uniqueWords = new Set((isZh ? allText : lowerAll).match(tokenRe) || []).size;
+  const phrases = ctx.lesson && Array.isArray(ctx.lesson.phrases) ? ctx.lesson.phrases : [];
+  let phraseHits = 0;
+  for (const p of phrases) {
+    const k = String(p || '').toLowerCase().trim();
+    if (!k) continue;
+    const hit = isZh ? lowerAll.includes(k) : new RegExp(`(^|[^a-z])${escapeRegExp(k)}([^a-z]|$)`).test(lowerAll);
+    if (hit) phraseHits += 1;
+  }
+  const corrections = [];
+  const seenC = new Set();
+  for (const h of studentTurns) {
+    if (!h.better || !String(h.better).trim()) continue;
+    const c = {
+      said: cleanText(h.text, 300),
+      better: cleanText(h.better, 300),
+      reason_ko: cleanText(h.reason_ko, 200) || '더 자연스러운 표현이에요.',
+    };
+    const key = `${c.said}|${c.better}`.toLowerCase();
+    if (seenC.has(key)) continue;
+    seenC.add(key);
+    corrections.push(c);
+    if (corrections.length >= 5) break;
+  }
+  const missions = missionList(ctx.lesson);
+  const defaultMission = missions.length
+    ? `${missions[0].text}${missions[0].key ? ` (“${missions[0].key}” 표현을 꼭 한 번 써 보기)` : ''}`
+    : '다음 수업에서 오늘 배운 표현으로 한 문장 더 길게 말해 보세요.';
+  const keyExpressions = fillKeyExpressions(lessonKeyExpressions(ctx.lesson), ctx);
+  const name = ctx.studentName || '학생';
+
+  if (turns === 0) {
+    return {
+      scores: { accuracy: 60, fluency: 55, vocabulary: 55, naturalness: 62, overall: 58 },
+      summary_ko: `${name}님은 오늘은 선생님 말을 듣고 수업을 시작했어요. 다음에는 짧은 한 문장이라도 말해 보면 성적표가 훨씬 풍부해져요.`,
+      corrections: [],
+      key_expressions: keyExpressions,
+      next_mission_ko: defaultMission,
+    };
+  }
+
+  let accuracy = 64 + Math.min(18, phraseHits * 5) + Math.min(10, Math.floor(avgWords / 2)) - Math.min(12, corrections.length * 3);
+  let fluency = 48 + Math.min(30, turns * 3) + Math.min(14, Math.floor(avgWords * 1.3));
+  let vocabulary = 50 + Math.min(24, uniqueWords * 2) + Math.min(10, phraseHits * 4);
+  let naturalness = 58 + Math.min(18, turns * 2) + Math.min(12, phraseHits * 4) - Math.min(10, corrections.length * 2);
+  accuracy = Math.max(35, Math.min(98, Math.round(accuracy)));
+  fluency = Math.max(35, Math.min(98, Math.round(fluency)));
+  vocabulary = Math.max(35, Math.min(98, Math.round(vocabulary)));
+  naturalness = Math.max(35, Math.min(98, Math.round(naturalness)));
+  const overall = Math.round((accuracy + fluency + vocabulary + naturalness) / 4);
+  const minsText = durationSec >= 60 ? `${Math.round(durationSec / 60)}분` : `${Math.max(1, Math.round(durationSec))}초`;
+  const praise = phraseHits > 0
+    ? `오늘 배운 표현을 ${phraseHits}개나 자연스럽게 써 줬어요.`
+    : turns >= 4
+      ? '오늘 꽤 여러 번 말을 이어 갔어요.'
+      : '오늘 용기 내서 말해 줬어요.';
+  const nextLine = corrections.length > 0
+    ? `교정 문장 ${corrections.length}개를 복습하면 다음 수업이 더 자연스러워져요.`
+    : '문장이 깔끔해서 다음에는 조금 더 길게 말해 봐도 좋아요.';
+  return {
+    scores: { accuracy, fluency, vocabulary, naturalness, overall },
+    summary_ko: `${name}님은 ${minsText} 동안 ${turns}번 말했어요. ${praise} ${nextLine}`,
+    corrections,
+    key_expressions: keyExpressions,
+    next_mission_ko: defaultMission,
+  };
+}
+
+function buildReportSystem(language, level) {
+  const target = language === 'zh' ? 'Mandarin Chinese' : 'English';
+  const guide = LEVEL_GUIDE[level] || LEVEL_GUIDE[3];
+  return [
+    `You are an expert ${target} speaking coach for a Korean learner. You just watched a short 1-on-1 video tutoring session and now write a warm, accurate post-class report in Korean.`,
+    `Student level: ${guide.label}.`,
+    `Evaluate only from the transcript provided. Be encouraging and specific. Never invent things the student did not say.`,
+    `If the transcript is very short or empty, give a gentle, low-pressure report with modest scores (around 55-65) and simple key expressions for today's lesson.`,
+    ``,
+    `Return ONLY a JSON object (no code fences, no extra text) with exactly these keys:`,
+    `{`,
+    `  "scores": { "accuracy": <integer 0-100>, "fluency": <integer 0-100>, "vocabulary": <integer 0-100>, "naturalness": <integer 0-100>, "overall": <integer 0-100> },`,
+    `  "summary_ko": "<2-3 sentence encouraging and specific evaluation in Korean. Mention something the student actually said.>",`,
+    `  "corrections": [ { "said": "<what the student said, in ${target}>", "better": "<a more natural or corrected ${target} sentence>", "reason_ko": "<short Korean reason>" } ],`,
+    `  "key_expressions": [ { "expr": "<useful ${target} expression for today's topic>", "meaning_ko": "<Korean meaning>", "example": "<one short example sentence in ${target}>" } ],`,
+    `  "next_mission_ko": "<one concrete, encouraging speaking mission for the next class, in Korean>"`,
+    `}`,
+    `corrections has up to 5 items, most useful first; use an empty array if there were no real corrections.`,
+    `key_expressions must have exactly 3 or 4 items for flashcard review.`,
+    `Scoring guide: accuracy = grammar and word choice; fluency = length, flow and confidence; vocabulary = range and variety of words; naturalness = how native-like the phrasing is. overall = balanced average.`,
+  ].join('\n');
+}
+
+function buildReportUser(ctx) {
+  const lines = [];
+  lines.push(`Student name: ${ctx.studentName}`);
+  lines.push(`Lesson: ${ctx.lesson && ctx.lesson.title ? ctx.lesson.title : 'Free Talk'}${ctx.lesson && ctx.lesson.subtitle ? ` — ${ctx.lesson.subtitle}` : ''}`);
+  if (ctx.lesson && ctx.lesson.phrases && ctx.lesson.phrases.length) {
+    lines.push(`Today's target expressions: ${ctx.lesson.phrases.join(', ')}`);
+  }
+  const missions = missionList(ctx.lesson);
+  if (missions.length) {
+    lines.push(`Today's speaking missions: ${missions.map((m, i) => `${i + 1}) ${m.text}${m.key ? ` [${m.key}]` : ''}`).join(' ; ')}`);
+  }
+  const mins = Math.max(0, Math.round((Number(ctx.durationSec) || 0) / 60));
+  lines.push(`Duration: about ${mins} minute(s)`);
+  lines.push('');
+  lines.push('Session transcript:');
+  if (!ctx.history || !ctx.history.length) {
+    lines.push('(no conversation yet)');
+  } else {
+    for (const h of ctx.history) {
+      if (h.role === 'teacher') lines.push(`Teacher: ${h.text}`);
+      else lines.push(`Student: ${h.text}${h.better ? `  [coach suggested: ${h.better}${h.reason_ko ? ` — ${h.reason_ko}` : ''}]` : ''}`);
+    }
+  }
+  lines.push('');
+  lines.push('Write the post-class report JSON in Korean as instructed.');
+  return lines.join('\n');
+}
+
+function normalizeReport(parsed, ctx) {
+  const fb = heuristicReport(ctx);
+  const p = parsed && typeof parsed === 'object' ? parsed : {};
+  const s = p.scores && typeof p.scores === 'object' ? p.scores : {};
+  const scores = {
+    accuracy: clampScoreValue(s.accuracy, fb.scores.accuracy),
+    fluency: clampScoreValue(s.fluency, fb.scores.fluency),
+    vocabulary: clampScoreValue(s.vocabulary, fb.scores.vocabulary),
+    naturalness: clampScoreValue(s.naturalness, fb.scores.naturalness),
+    overall: 0,
+  };
+  scores.overall = clampScoreValue(
+    s.overall,
+    Math.round((scores.accuracy + scores.fluency + scores.vocabulary + scores.naturalness) / 4)
+  );
+
+  const corrections = [];
+  if (Array.isArray(p.corrections)) {
+    for (const c of p.corrections) {
+      if (!c || typeof c !== 'object') continue;
+      const said = cleanText(c.said || c.original, 300);
+      const better = cleanText(c.better || c.corrected || c.natural, 300);
+      if (!better) continue;
+      corrections.push({ said, better, reason_ko: cleanText(c.reason_ko || c.reason, 200) });
+      if (corrections.length >= 5) break;
+    }
+  }
+
+  const keyList = [];
+  if (Array.isArray(p.key_expressions)) {
+    for (const k of p.key_expressions) {
+      if (!k || typeof k !== 'object') continue;
+      const expr = cleanText(k.expr || k.expression || k.phrase, 100);
+      if (!expr) continue;
+      keyList.push({ expr, meaning_ko: cleanText(k.meaning_ko || k.meaning, 160), example: cleanText(k.example, 240) });
+      if (keyList.length >= 4) break;
+    }
+  }
+  const keyExpressions = fillKeyExpressions(keyList, ctx);
+
+  return {
+    scores,
+    summary_ko: cleanText(p.summary_ko, 700) || fb.summary_ko,
+    corrections: Array.isArray(p.corrections) ? corrections : fb.corrections,
+    key_expressions: keyExpressions,
+    next_mission_ko: cleanText(p.next_mission_ko, 400) || fb.next_mission_ko,
   };
 }
 
@@ -677,6 +1117,91 @@ async function handleTts(req, res) {
   }
 }
 
+// ---------------------------------------------------------------- STT (Groq Whisper 정밀 인식)
+function mimeToExt(mimeType, language) {
+  const m = String(mimeType || '').toLowerCase();
+  if (m.includes('mp4') || m.includes('m4a')) return 'mp4';
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+  if (m.includes('wav')) return 'wav';
+  if (m.includes('ogg')) return 'ogg';
+  if (m.includes('webm')) return 'webm';
+  return language === 'zh' ? 'webm' : 'webm';
+}
+
+async function transcribeGroq(buf, mimeType, language) {
+  const type = String(mimeType || 'audio/webm').trim() || 'audio/webm';
+  const ext = mimeToExt(type, language);
+  const form = new FormData();
+  form.append('file', new Blob([buf], { type }), `voice.${ext}`);
+  form.append('model', STT_MODEL);
+  form.append('language', language === 'zh' ? 'zh' : 'en');
+  form.append('response_format', 'json');
+  form.append('temperature', '0');
+
+  const t = withTimeout(UPSTREAM_TIMEOUT_MS);
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+      body: form,
+      signal: t.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      throw new Error(`groq stt ${res.status}: ${scrub(msg)}`);
+    }
+    return cleanText(data && data.text, 1200);
+  } finally {
+    t.done();
+  }
+}
+
+async function handleStt(req, res) {
+  let buf = null;
+  let mimeType = '';
+  const body = req.body;
+  if (Buffer.isBuffer(body)) {
+    buf = body;
+    mimeType = String(req.get('content-type') || 'audio/webm').split(';')[0].trim();
+  } else if (body && typeof body === 'object') {
+    mimeType = cleanText(body.mimeType, 80).split(';')[0].trim();
+    let b64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : '';
+    const dataUrl = b64.match(/^data:([^;,]+)?;base64,(.*)$/s);
+    if (dataUrl) {
+      if (!mimeType && dataUrl[1]) mimeType = dataUrl[1].trim();
+      b64 = dataUrl[2];
+    }
+    b64 = b64.replace(/\s+/g, '');
+    if (b64) {
+      try {
+        buf = Buffer.from(b64, 'base64');
+      } catch (_e) {
+        buf = null;
+      }
+    }
+  }
+
+  if (!buf || buf.length < 64) {
+    return res.status(400).json({ ok: false, error: 'empty_audio', message: '녹음된 소리가 비어 있습니다.' });
+  }
+  if (buf.length > STT_MAX_BYTES) {
+    return res.status(413).json({ ok: false, error: 'too_large', message: '녹음이 너무 깁니다. 짧게 나눠서 말해 주세요.' });
+  }
+  const language = body && typeof body === 'object' && body.language === 'zh' ? 'zh' : 'en';
+
+  if (!GROQ_API_KEY) {
+    return res.json({ ok: false, fallback: true, reason: 'groq_not_configured' });
+  }
+  try {
+    const text = await transcribeGroq(buf, mimeType || 'audio/webm', language);
+    return res.json({ ok: true, text, provider: 'groq-whisper' });
+  } catch (err) {
+    console.warn('[stt]', scrub(err && err.message));
+    return res.json({ ok: false, fallback: true, reason: 'groq_failed' });
+  }
+}
+
 // ---------------------------------------------------------------- API 라우트
 app.get('/api/health', async (req, res) => {
   const payload = {
@@ -695,6 +1220,13 @@ app.get('/api/health', async (req, res) => {
       voices: { en: TTS_VOICES.en.default, zh: TTS_VOICES.zh.default },
       cacheEntries: ttsCache.size,
     },
+    stt: {
+      configured: Boolean(GROQ_API_KEY),
+      model: STT_MODEL,
+      provider: 'groq-whisper',
+      maxBytes: STT_MAX_BYTES,
+    },
+    report: { available: true, fallback: 'heuristic' },
   };
 
   if (String(req.query.probe || '') === '1') {
@@ -741,6 +1273,8 @@ app.get('/api/health', async (req, res) => {
 app.get('/api/tts', ttsRateLimit, handleTts);
 app.post('/api/tts', ttsRateLimit, handleTts);
 
+app.post('/api/stt', requirePin, sttRateLimit, handleStt);
+
 app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
   const body = req.body || {};
   const language = body.language === 'zh' ? 'zh' : body.language === 'en' ? 'en' : '';
@@ -766,8 +1300,12 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
         phrases: Array.isArray(body.lesson.phrases)
           ? body.lesson.phrases.slice(0, 8).map((p) => cleanText(p, 40)).filter(Boolean)
           : [],
+        missions: sanitizeMissions(body.lesson.missions),
       }
     : null;
+  if (lesson && !lesson.missions.length && lesson.phrases.length) {
+    lesson.missions = lesson.phrases.slice(0, 3).map((p) => ({ text: `Use "${p}" in a sentence.`, key: p }));
+  }
 
   const history = Array.isArray(body.history)
     ? body.history
@@ -776,28 +1314,15 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
         .map((h) => ({ role: h.role, text: cleanText(h.text, 400) }))
         .filter((h) => h.text)
     : [];
+  const missionsDone = Array.isArray(body.missionsDone)
+    ? body.missionsDone.map((n) => parseInt(n, 10)).filter((n) => n >= 1 && n <= 3)
+    : [];
 
-  const ctx = { language, level, lesson, studentName, teacherName };
+  const ctx = { language, level, lesson, studentName, teacherName, missionsDone, message };
   const system = systemPrompt(ctx);
-  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction });
+  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction, missionsDone });
 
-  let out = null;
-  const attempts = [];
-
-  if (GEMINI_API_KEY) {
-    try {
-      out = await callGemini(system, user);
-    } catch (err) {
-      attempts.push(scrub(err.message));
-    }
-  }
-  if (!out && GROQ_API_KEY) {
-    try {
-      out = await callGroq(system, user);
-    } catch (err) {
-      attempts.push(scrub(err.message));
-    }
-  }
+  const { out, attempts } = await generateLlmJson(system, user, { maxOutputTokens: 900, maxTokens: 900 });
 
   if (!out) {
     // 키가 없거나 두 제공자 모두 실패: 수업이 끊기지 않도록 부드러운 기본 응답
@@ -826,6 +1351,84 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
   }
 
   return res.json({ ok: true, ...normalizeResponse(parsed, ctx), source: out.source, degraded: false });
+});
+
+app.post('/api/report', requirePin, rateLimit, async (req, res) => {
+  const body = req.body || {};
+  const language = body.language === 'zh' ? 'zh' : body.language === 'en' ? 'en' : '';
+  if (!language) {
+    return res.status(400).json({ ok: false, error: 'bad_language', message: 'language는 en 또는 zh 여야 합니다.' });
+  }
+  const level = Math.min(5, Math.max(1, Number(body.level) || 3));
+  const studentName = cleanText(body.studentName, 24) || '학생';
+  const lessonRaw = body.lesson && typeof body.lesson === 'object' ? body.lesson : null;
+  const lesson = lessonRaw
+    ? {
+        title: cleanText(lessonRaw.title, 80),
+        subtitle: cleanText(lessonRaw.subtitle, 120),
+        phrases: Array.isArray(lessonRaw.phrases)
+          ? lessonRaw.phrases.slice(0, 8).map((p) => cleanText(p, 40)).filter(Boolean)
+          : [],
+        missions: sanitizeMissions(lessonRaw.missions),
+        steps: sanitizeSteps(lessonRaw.steps),
+      }
+    : null;
+  const history = Array.isArray(body.history)
+    ? body.history
+        .filter((h) => h && (h.role === 'teacher' || h.role === 'student') && typeof h.text === 'string')
+        .slice(-40)
+        .map((h) => {
+          const item = { role: h.role, text: cleanText(h.text, 400) };
+          if (h.role === 'student' && h.better) {
+            item.better = cleanText(h.better, 300);
+            item.reason_ko = cleanText(h.reason_ko, 200);
+          }
+          return item;
+        })
+        .filter((h) => h.text)
+    : [];
+  const durationSec = Math.max(0, Math.min(7200, Number(body.durationSec) || 0));
+  const ctx = { language, level, lesson, studentName, history, durationSec };
+
+  const system = buildReportSystem(language, level);
+  const user = buildReportUser(ctx);
+  const attempts = [];
+  const llmOpts = { maxOutputTokens: 1600, maxTokens: 1600, temperature: 0.4 };
+
+  if (GEMINI_API_KEY) {
+    try {
+      const out = await callGemini(system, user, llmOpts);
+      const parsed = extractJson(out.text);
+      if (parsed) {
+        return res.json({ ok: true, ...normalizeReport(parsed, ctx), source: out.source, degraded: false });
+      }
+      attempts.push('gemini: 응답 JSON을 읽지 못했습니다');
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+  if (GROQ_API_KEY) {
+    try {
+      const out = await callGroq(system, user, llmOpts);
+      const parsed = extractJson(out.text);
+      if (parsed) {
+        return res.json({ ok: true, ...normalizeReport(parsed, ctx), source: out.source, degraded: false });
+      }
+      attempts.push('groq: 응답 JSON을 읽지 못했습니다');
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+
+  return res.json({
+    ok: true,
+    ...heuristicReport(ctx),
+    source: 'heuristic-fallback',
+    degraded: true,
+    note: attempts.length
+      ? 'AI 분석을 잠시 불러오지 못해 기본 분석으로 성적표를 만들었어요.'
+      : 'AI 키가 없어 기본 분석으로 성적표를 만들었어요.',
+  });
 });
 
 // ---------------------------------------------------------------- 정적 파일

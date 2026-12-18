@@ -2,7 +2,7 @@
 /**
  * 로컬 검증 스크립트 — API 키 없이도 서버·정적 파일·응답 형식이 정상인지 확인합니다.
  *   node scripts/smoke-test.mjs
- * 실제 AI 호출은 하지 않습니다(키가 없으면 로컬 기본 응답으로 동작).
+ * 실제 AI 호출은 하지 않습니다(키가 없으면 로컬 기본 응답/휴리스틱 성적표로 동작).
  */
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -69,13 +69,47 @@ const chatBody = (over = {}) => ({
   level: 3,
   studentName: '지윤',
   teacherName: 'Miss Lucy',
-  lesson: { title: 'Free Talk', subtitle: '자유 대화', phrases: ['weekend'] },
+  lesson: {
+    title: 'A Busy Morning',
+    subtitle: '바쁜 아침',
+    phrases: ['wake up', 'commute', 'coffee'],
+    missions: [
+      { text: '몇 시에 일어나는지 말해 보세요', key: 'wake up' },
+      { text: '아침에 마시는 것을 말해 보세요', key: 'coffee' },
+      { text: '출근길 이야기를 해 보세요', key: 'commute' },
+    ],
+  },
   history: [
-    { role: 'teacher', text: 'What did you do today?' },
-    { role: 'student', text: 'I go to work.' },
+    { role: 'teacher', text: 'How does your morning usually start?' },
+    { role: 'student', text: 'I wake up at six.' },
   ],
   message: 'Yesterday I play soccer.',
   hintUsed: false,
+  ...over,
+});
+
+const reportBody = (over = {}) => ({
+  language: 'en',
+  level: 3,
+  studentName: '지윤',
+  lesson: {
+    title: 'A Busy Morning',
+    subtitle: '바쁜 아침',
+    phrases: ['wake up', 'commute', 'coffee', 'on time'],
+    missions: [{ text: '몇 시에 일어나는지 말해 보세요', key: 'wake up' }],
+    steps: {
+      learn: [{ text: 'wake up', ko: '일어나다' }, { text: 'commute', ko: '출근하다' }, { text: 'on time', ko: '제시간에' }],
+      practice: [{ text: 'I usually wake up at six.', ko: '보통 6시에 일어나요.' }],
+      apply: [{ text: 'I wake up early to commute on time.', ko: '제시간에 출근하려고 일찍 일어나요.' }],
+    },
+  },
+  history: [
+    { role: 'teacher', text: 'How does your morning usually start?' },
+    { role: 'student', text: 'I wake up at six and drink coffee.', better: 'I wake up at six and have coffee.', reason_ko: '커피는 have coffee가 더 자연스러워요.' },
+    { role: 'teacher', text: 'What time do you commute?' },
+    { role: 'student', text: 'I commute at seven every day.' },
+  ],
+  durationSec: 640,
   ...over,
 });
 
@@ -83,7 +117,7 @@ async function main() {
   // ---------------------------------------------- 1) 키 없음 · PIN 없음
   const port = 4611;
   const base = `http://127.0.0.1:${port}`;
-  console.log('\n[1] API 키 없이 기동 (기본 응답 모드)');
+  console.log('\n[1] API 키 없이 기동 (기본 응답/휴리스틱 모드)');
   const server = startServer(port, {});
   const up = await waitHealthy(base);
   check('서버가 /api/health 로 응답', up);
@@ -94,8 +128,10 @@ async function main() {
 
   const health = await (await fetch(`${base}/api/health`)).json();
   check('health.ok === true', health.ok === true);
-  check('version === 1.1.0', health.version === '1.1.0', health.version);
+  check('version === 2.0.0', health.version === '2.0.0', health.version);
   check('health.tts 엔진 노출', Boolean(health.tts && health.tts.engine), JSON.stringify(health.tts));
+  check('health.stt 정보 노출 (키 없음이면 configured=false)', health.stt && health.stt.model === 'whisper-large-v3-turbo' && health.stt.configured === false, JSON.stringify(health.stt));
+  check('health.report 정보 노출', Boolean(health.report && health.report.available === true));
   check('키가 없으면 degraded === true', health.degraded === true);
   check('pinRequired === false (ACCESS_PIN 미설정)', health.pinRequired === false);
   check('기본 Gemini 모델 노출', health.gemini && health.gemini.model === 'gemini-3.5-flash-lite', JSON.stringify(health.gemini));
@@ -104,9 +140,11 @@ async function main() {
   const indexRes = await fetch(`${base}/`);
   const indexHtml = await indexRes.text();
   check('GET / 200', indexRes.status === 200);
-  check('index.html 에 홈 프로필 그리드·언어 전환 요소', indexHtml.includes('profileGrid') && indexHtml.includes('langSwitch'));
+  check('index.html 에 홈 프로필 그리드·언어 전환·지난 성적표 요소', indexHtml.includes('profileGrid') && indexHtml.includes('langSwitch') && indexHtml.includes('pastReportsBtn'));
   check('index.html 에 화상 프레임·공유 말풍선 요소', indexHtml.includes('teacherPhoto') && indexHtml.includes('shareText') && indexHtml.includes('shareTitle'));
-  check('index.html 에 힌트/천천히/다시 듣기/대답/말했어요/다음 버튼', ['hintBtn', 'slowBtn', 'replayBtn', 'micBtn', 'sendBtn', 'nextBtn', 'muteBtn', 'camBtn', 'endBtn', 'ttsAudio'].every((id) => indexHtml.includes(`id="${id}"`)));
+  check('index.html 에 v2 Hands-free UI 요소', ['handsFreeBtn', 'teacherStateBadge', 'waveBars', 'panelToggleBtn', 'micBtn', 'sendBtn', 'ttsAudio'].every((id) => indexHtml.includes(`id="${id}"`)));
+  check('index.html 에 우측 교재·교정 패널 요소', ['studyPanel', 'tabLive', 'tabLesson', 'paneLive', 'paneLesson', 'liveList', 'lessonSteps', 'missionList'].every((id) => indexHtml.includes(`id="${id}"`)));
+  check('index.html 에 AI 성적표·플래시카드 요소', ['reportRadar', 'scoreBars', 'reportCorrections', 'reportNextMission', 'flashcard', 'flashExpr', 'flashMeaning', 'flashListen', 'againBtn', 'lobbyBtn'].every((id) => indexHtml.includes(`id="${id}"`)));
 
   for (const file of ['/styles.css', '/app.js', '/curriculum.js']) {
     const res = await fetch(`${base}${file}`);
@@ -116,6 +154,10 @@ async function main() {
   const appJs = await (await fetch(`${base}/app.js`)).text();
   check('app.js 가 /api/tts 와 <audio> 재생을 사용', appJs.includes('/api/tts') && appJs.includes('ttsAudio'));
   check('app.js 에 speechSynthesis 폴백과 음량/무음모드 안내 존재', appJs.includes('speechSynthesis') && indexHtml.includes('음량/무음모드'));
+  check('app.js 가 Hands-free(MediaRecorder + VAD + /api/stt + SR 폴백) 구현', appJs.includes('MediaRecorder') && appJs.includes('createAnalyser') && appJs.includes('/api/stt') && appJs.includes('SpeechRecognition'));
+  check('app.js 가 /api/report · localStorage 성적표 저장 · 플래시카드 구현', appJs.includes('/api/report') && appJs.includes('store.reports') && appJs.includes('flashcard'));
+  const curriculumJs = await (await fetch(`${base}/curriculum.js`)).text();
+  check('curriculum.js 에 Learn/Practice/Apply 단계와 미션 3개 포함', curriculumJs.includes('steps') && curriculumJs.includes('missions') && curriculumJs.includes('Learn'));
 
   // 선생님 사진 4장
   for (const teacher of ['emma', 'mia', 'lily', 'xiaomei']) {
@@ -156,6 +198,7 @@ async function main() {
   const ttsEmpty = await fetch(`${base}/api/tts?lang=en&text=`);
   check('/api/tts 빈 text → 400', ttsEmpty.status === 400);
 
+  // /api/chat (키 없음 · 로컬 폴백)
   const chatRes = await fetch(`${base}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -166,9 +209,28 @@ async function main() {
   check('chat.ok === true', chat.ok === true);
   check('chat.degraded === true (키 없음)', chat.degraded === true);
   check('chat.source === local-fallback', chat.source === 'local-fallback');
-  check('응답 필드 reply/praise/correction/hint/followUpQuestion 존재',
-    ['reply', 'praise', 'correction', 'hint', 'followUpQuestion'].every((k) => typeof chat[k] === 'string'),
-    JSON.stringify(chat).slice(0, 200));
+  check('응답 필드 reply/praise/correction/hint/followUpQuestion/korean_note 존재',
+    ['reply', 'praise', 'correction', 'hint', 'followUpQuestion', 'korean_note'].every((k) => typeof chat[k] === 'string'),
+    JSON.stringify(chat).slice(0, 240));
+  check('응답에 paraphrase 필드 존재(null 허용) · mission_hit 숫자', (chat.paraphrase === null || typeof chat.paraphrase === 'object') && typeof chat.mission_hit === 'number', JSON.stringify(chat).slice(0, 240));
+
+  const missionChat = await (
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatBody({ message: 'I wake up at six every morning.' })),
+    })
+  ).json();
+  check('로컬 폴백에서도 미션 표현("wake up")을 쓰면 mission_hit === 1', missionChat.mission_hit === 1, String(missionChat.mission_hit));
+
+  const missionDoneChat = await (
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatBody({ message: 'I wake up at six every morning.', missionsDone: [1] })),
+    })
+  ).json();
+  check('이미 완료한 미션은 다시 체크하지 않음 (mission_hit === 0)', missionDoneChat.mission_hit === 0, String(missionDoneChat.mission_hit));
 
   const zhChat = await (
     await fetch(`${base}/api/chat`, {
@@ -200,6 +262,95 @@ async function main() {
     body: JSON.stringify(chatBody({ message: '   ' })),
   });
   check('빈 발화 → 400', emptyRes.status === 400);
+
+  // /api/stt (키 없음 → fallback:true)
+  const sttDummy = Buffer.alloc(800, 1).toString('base64');
+  const sttNoKey = await fetch(`${base}/api/stt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ audioBase64: sttDummy, mimeType: 'audio/webm', language: 'en' }),
+  });
+  const sttNoKeyJson = await sttNoKey.json();
+  check('/api/stt (GROQ 키 없음) → 200 { ok:false, fallback:true }', sttNoKey.status === 200 && sttNoKeyJson.ok === false && sttNoKeyJson.fallback === true, JSON.stringify(sttNoKeyJson));
+
+  const sttDataUrl = await fetch(`${base}/api/stt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ audioBase64: `data:audio/mp4;base64,${sttDummy}`, language: 'zh' }),
+  });
+  const sttDataUrlJson = await sttDataUrl.json();
+  check('/api/stt data URL 형식 base64 도 접수 (fallback:true)', sttDataUrl.status === 200 && sttDataUrlJson.ok === false && sttDataUrlJson.fallback === true, JSON.stringify(sttDataUrlJson));
+
+  const sttRaw = await fetch(`${base}/api/stt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'audio/webm' },
+    body: Buffer.alloc(1024, 7),
+  });
+  const sttRawJson = await sttRaw.json();
+  check('/api/stt raw audio 본문도 접수 (fallback:true)', sttRaw.status === 200 && sttRawJson.fallback === true, `${sttRaw.status} ${JSON.stringify(sttRawJson)}`);
+
+  const sttEmptyRes = await fetch(`${base}/api/stt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ audioBase64: '', language: 'en' }),
+  });
+  check('/api/stt 빈 오디오 → 400', sttEmptyRes.status === 400 && (await sttEmptyRes.json()).error === 'empty_audio');
+
+  const sttTooBig = await fetch(`${base}/api/stt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'audio/webm' },
+    body: Buffer.alloc(6 * 1024 * 1024 + 1024, 1),
+  });
+  check('/api/stt 6MB 초과 오디오 → 413', sttTooBig.status === 413, String(sttTooBig.status));
+
+  // /api/report (키 없음 → 결정적 휴리스틱 성적표)
+  const reportRes = await fetch(`${base}/api/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reportBody()),
+  });
+  const report = await reportRes.json();
+  check('/api/report 200', reportRes.status === 200);
+  check('report.ok === true · degraded === true · source heuristic-fallback', report.ok === true && report.degraded === true && report.source === 'heuristic-fallback', JSON.stringify(report).slice(0, 200));
+  check('report.scores 4영역+overall 모두 0-100 정수', ['accuracy', 'fluency', 'vocabulary', 'naturalness', 'overall'].every((k) => Number.isInteger(report.scores[k]) && report.scores[k] >= 0 && report.scores[k] <= 100), JSON.stringify(report.scores));
+  check('report.summary_ko 비어 있지 않음', typeof report.summary_ko === 'string' && report.summary_ko.length > 10);
+  check('report.corrections 배열 (최대 5) · 교정 문장 포함', Array.isArray(report.corrections) && report.corrections.length >= 1 && report.corrections.length <= 5 && report.corrections[0].better.includes('have coffee'), JSON.stringify(report.corrections));
+  check('report.key_expressions 3~4개 (교재 표현 기반)', Array.isArray(report.key_expressions) && report.key_expressions.length >= 3 && report.key_expressions.length <= 4, String(report.key_expressions && report.key_expressions.length));
+  check('report.next_mission_ko 비어 있지 않음', typeof report.next_mission_ko === 'string' && report.next_mission_ko.length > 3);
+
+  const report2 = await (
+    await fetch(`${base}/api/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reportBody()),
+    })
+  ).json();
+  check('휴리스틱 성적표는 결정적 (같은 입력 → 같은 점수)', JSON.stringify(report.scores) === JSON.stringify(report2.scores), `${JSON.stringify(report.scores)} vs ${JSON.stringify(report2.scores)}`);
+
+  const reportEmpty = await (
+    await fetch(`${base}/api/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reportBody({ history: [], durationSec: 12 })),
+    })
+  ).json();
+  check('대화가 아주 짧아도 성적표가 깨지지 않음', reportEmpty.ok === true && ['accuracy', 'overall'].every((k) => Number.isInteger(reportEmpty.scores[k])) && reportEmpty.key_expressions.length >= 3 && reportEmpty.summary_ko.length > 5, JSON.stringify(reportEmpty).slice(0, 200));
+
+  const reportZh = await (
+    await fetch(`${base}/api/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reportBody({ language: 'zh', studentName: '채영', lesson: { title: '你好！自我介绍', phrases: ['你好', '我叫', '很高兴'], steps: { learn: [{ text: '你好', ko: '안녕하세요' }, { text: '我叫', ko: '저는 ~라고 해요' }, { text: '很高兴', ko: '반가워요' }] }, missions: [{ text: '이름을 말해 보세요', key: '我叫' }] }, history: [{ role: 'teacher', text: '你叫什么名字？' }, { role: 'student', text: '我叫彩英，很高兴认识你。' }] })),
+    })
+  ).json();
+  check('중국어 성적표 요청도 동작', reportZh.ok === true && reportZh.key_expressions.length >= 3 && reportZh.scores.overall >= 0, JSON.stringify(reportZh).slice(0, 160));
+
+  const reportBad = await fetch(`${base}/api/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reportBody({ language: 'jp' })),
+  });
+  check('/api/report 잘못된 language → 400', reportBad.status === 400);
 
   const notFound = await fetch(`${base}/api/nope`);
   check('없는 API → 404 JSON', notFound.status === 404 && (await notFound.json()).error === 'not_found');
@@ -241,6 +392,35 @@ async function main() {
       body: JSON.stringify(chatBody()),
     });
     check('맞는 PIN → 200', rightPin.status === 200);
+
+    const sttNoPin = await fetch(`${base2}/api/stt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audioBase64: sttDummy, language: 'en' }),
+    });
+    check('PIN 없이 /api/stt → 401', sttNoPin.status === 401);
+
+    const sttWithPin = await fetch(`${base2}/api/stt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Access-Pin': '2468' },
+      body: JSON.stringify({ audioBase64: sttDummy, language: 'en' }),
+    });
+    const sttWithPinJson = await sttWithPin.json();
+    check('맞는 PIN으로 /api/stt → 200', sttWithPin.status === 200 && sttWithPinJson.fallback === true);
+
+    const reportNoPin = await fetch(`${base2}/api/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(reportBody()),
+    });
+    check('PIN 없이 /api/report → 401', reportNoPin.status === 401 && (await reportNoPin.json()).error === 'pin_required');
+
+    const reportWithPin = await fetch(`${base2}/api/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Access-Pin': '2468' },
+      body: JSON.stringify(reportBody()),
+    });
+    check('맞는 PIN으로 /api/report → 200', reportWithPin.status === 200 && (await reportWithPin.json()).ok === true);
 
     await stopServer(server2);
   }

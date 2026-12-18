@@ -1,8 +1,8 @@
 {
   "name": "jiyoon-ai-tutor",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "실시간 마이크 + AI 자유 대화로 영어·중국어 회화를 연습하는 화상 튜터 웹앱",
+  "description": "실시간 마이크 + AI 자유 대화 + Hands-free 자동 대화 + 수업 후 AI 성적표로 영어·중국어 회화를 연습하는 화상 튜터 웹앱",
   "main": "server.js",
   "engines": {
     "node": ">=18"

@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
 <meta name="theme-color" content="#e6f2ef" />
-<meta name="description" content="실제 선생님과 화상수업하는 느낌의 AI 영어·중국어 화상 튜터 웹앱" />
+<meta name="description" content="실제 선생님과 화상수업하는 느낌의 AI 영어·중국어 화상 튜터 — 손대지 않고 이어지는 자동 대화, 실시간 원어민 표현 교정, 수업 후 4영역 AI 성적표" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="default" />
 <meta name="apple-mobile-web-app-title" content="AI 화상 튜터" />
@@ -35,10 +35,11 @@
     <div class="profile-grid" id="profileGrid"></div>
 
     <button id="addProfileBtn" class="add-profile-btn" type="button">＋ 프로필 추가</button>
+    <button id="pastReportsBtn" class="past-reports-btn" type="button" hidden>📊 지난 성적표 <span id="pastReportsCount" class="past-count"></span></button>
 
     <p class="lobby-note">
       💡 마이크 권한을 허용해 주세요. 이어폰을 끼면 더 잘 들려요.<br />
-      <span class="muted">🔈 소리가 안 들리면 기기 음량/무음모드를 확인해 주세요.</span>
+      <span class="muted">🔁 선생님이 말을 마치면 마이크가 자동으로 켜져요 · 🔈 소리가 안 들리면 기기 음량/무음모드를 확인해 주세요.</span>
     </p>
   </section>
 
@@ -50,99 +51,215 @@
           <h2 id="lessonTitle">Lesson 1. A Busy Morning</h2>
           <p id="lessonMeta">A2 · 5분 · 지윤의 수업</p>
         </div>
-        <button id="timerChip" class="timer-pill" title="눌러서 일시정지" type="button"><span id="timerText">20:00</span></button>
+        <div class="call-header-right">
+          <button id="panelToggleBtn" class="panel-toggle" type="button" aria-label="교재와 교정 노트 열기">📓 교재·교정</button>
+          <button id="timerChip" class="timer-pill" title="눌러서 일시정지" type="button"><span id="timerText">20:00</span></button>
+        </div>
       </div>
       <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
     </header>
 
-    <div class="teacher-video" id="teacherStage">
-      <img id="teacherPhoto" src="images/teacher-mia.png" alt="선생님 화상 화면" />
-      <div class="video-shade"></div>
-      <div class="video-id">
-        <span class="live-dot"></span>
-        <strong id="teacherNamePlate">Teacher Mia</strong>
-        <span class="eq" id="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <div class="classroom-main">
+      <div class="call-col">
+        <div class="teacher-video" id="teacherStage">
+          <img id="teacherPhoto" src="images/teacher-mia.png" alt="선생님 화상 화면" />
+          <div class="video-shade"></div>
+          <div id="teacherStateBadge" class="teacher-state" data-state="idle"><span class="state-dot"></span><span id="teacherStateText">대기 중</span></div>
+          <div class="wave-bars" id="waveBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="video-id">
+            <span class="live-dot"></span>
+            <strong id="teacherNamePlate">Teacher Mia</strong>
+            <span class="eq" id="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          </div>
+          <div class="pip" id="pip">
+            <video id="selfVideo" autoplay playsinline muted></video>
+            <button id="pipCamBtn" class="pip-cam" aria-label="내 카메라 끄기" type="button">📷</button>
+          </div>
+        </div>
+
+        <div class="share-panel">
+          <div class="share-head">
+            <span class="share-dot"></span>
+            <strong id="shareTitle">Teacher Mia is sharing</strong>
+            <span class="share-chip">⭐ 말하기</span>
+          </div>
+
+          <div class="share-current">
+            <img id="shareAvatar" class="share-avatar" src="images/teacher-mia.png" alt="" />
+            <div class="share-bubble-wrap">
+              <div id="shareTag" class="share-tag" hidden></div>
+              <div id="shareText" class="share-bubble">Hi! I am your teacher.</div>
+            </div>
+            <div class="share-actions">
+              <button id="replayBtn" class="act-btn act-dark" type="button">🔊 다시 듣기</button>
+              <button id="slowBtn" class="act-btn act-cream" type="button">🐢 천천히</button>
+            </div>
+          </div>
+
+          <div class="share-history" id="bubbles" aria-live="polite"></div>
+
+          <div class="answer-area">
+            <div id="liveCaption" class="live-caption" hidden>
+              <span class="caption-label" id="captionLabel">🎙 인식 중</span>
+              <span id="captionText"></span>
+            </div>
+            <div class="ctl-note" id="ctlNote" hidden></div>
+            <p class="answer-hint">
+              <span>편하게 대답하세요. 길게 말해도 좋아요.</span>
+              <button id="handsFreeBtn" class="mode-toggle is-on" type="button" aria-pressed="true">🔁 자동 대화 ON</button>
+              <button id="kbBtn" class="kb-toggle" type="button">⌨️ 직접 입력</button>
+            </p>
+            <div class="answer-btns">
+              <button id="hintBtn" class="pill-btn pill-light" type="button">💡 힌트</button>
+              <button id="micBtn" class="pill-btn pill-orange" type="button" aria-pressed="false">
+                <span class="mic-ico">🎙️</span><span id="micLabel">대답...</span>
+              </button>
+              <button id="sendBtn" class="pill-btn pill-light" type="button" disabled>✓ 말했어요</button>
+            </div>
+            <div class="text-row" id="textRow" hidden>
+              <input id="textInput" type="text" placeholder="영어/중국어로 입력하거나 한국어로 물어봐도 돼요" autocomplete="off" enterkeyhint="send" />
+              <button id="textSend" class="btn-mini" type="button">보내기</button>
+            </div>
+            <p class="sound-tip" id="soundTip">🔈 소리가 안 들리면 기기 음량/무음모드를 확인해 주세요.</p>
+          </div>
+        </div>
+
+        <footer class="call-toolbar">
+          <button id="muteBtn" class="tool-round" type="button" aria-label="마이크 음소거" aria-pressed="false">🎙️</button>
+          <button id="camBtn" class="tool-round" type="button" aria-label="내 카메라 켜기" aria-pressed="false">📷</button>
+          <button id="endBtn" class="tool-end" type="button" aria-label="수업 종료 & 성적표" title="수업 종료 & 성적표">📞</button>
+          <button id="nextBtn" class="tool-next" type="button">다음 →</button>
+        </footer>
       </div>
-      <div class="pip" id="pip">
-        <video id="selfVideo" autoplay playsinline muted></video>
-        <button id="pipCamBtn" class="pip-cam" aria-label="내 카메라 끄기" type="button">📷</button>
-      </div>
+
+      <!-- 데스크톱 오른쪽 패널 / 모바일 탭 드로어 -->
+      <aside id="studyPanel" class="study-panel" aria-label="교재와 실시간 교정">
+        <div class="panel-head">
+          <div class="panel-tabs" role="tablist">
+            <button id="tabLive" class="panel-tab is-active" role="tab" aria-selected="true" aria-controls="paneLive" type="button">📝 실시간 교정 <span id="liveCount" class="tab-count">0</span></button>
+            <button id="tabLesson" class="panel-tab" role="tab" aria-selected="false" aria-controls="paneLesson" type="button">📘 오늘의 교재</button>
+          </div>
+          <button id="panelCloseBtn" class="panel-close" type="button" aria-label="노트 닫기">✕</button>
+        </div>
+
+        <div id="paneLive" class="panel-pane is-active" role="tabpanel" aria-labelledby="tabLive">
+          <div id="liveEmpty" class="panel-empty">
+            <span class="empty-emoji">✨</span>
+            <p><strong>실시간 교정 노트</strong></p>
+            <p>내가 한 말을 원어민이 더 자연스럽게 바꿔 주면 여기에 쌓여요. 🔊를 눌러 바로 들어 볼 수 있어요.</p>
+          </div>
+          <div id="liveList" class="live-list"></div>
+        </div>
+
+        <div id="paneLesson" class="panel-pane" role="tabpanel" aria-labelledby="tabLesson" hidden>
+          <div class="lesson-panel-head">
+            <h3 id="lessonPanelTitle">오늘의 교재</h3>
+            <p id="lessonPanelSub"></p>
+          </div>
+          <div id="lessonSteps" class="lesson-steps"></div>
+          <div class="mission-block">
+            <div class="mission-head">
+              <h4>🎯 오늘의 말하기 미션</h4>
+              <span id="missionCount" class="mission-count">0/3</span>
+            </div>
+            <p class="mission-help">미션 표현을 자연스럽게 쓰면 자동으로 체크돼요.</p>
+            <div id="missionList" class="mission-list"></div>
+          </div>
+        </div>
+      </aside>
     </div>
-
-    <div class="share-panel">
-      <div class="share-head">
-        <span class="share-dot"></span>
-        <strong id="shareTitle">Teacher Mia is sharing</strong>
-        <span class="share-chip">⭐ 말하기</span>
-      </div>
-
-      <div class="share-current">
-        <img id="shareAvatar" class="share-avatar" src="images/teacher-mia.png" alt="" />
-        <div class="share-bubble-wrap">
-          <div id="shareTag" class="share-tag" hidden></div>
-          <div id="shareText" class="share-bubble">Hi! I am your teacher.</div>
-        </div>
-        <div class="share-actions">
-          <button id="replayBtn" class="act-btn act-dark" type="button">🔊 다시 듣기</button>
-          <button id="slowBtn" class="act-btn act-cream" type="button">🐢 천천히</button>
-        </div>
-      </div>
-
-      <div class="share-history" id="bubbles" aria-live="polite"></div>
-
-      <div class="answer-area">
-        <div id="liveCaption" class="live-caption" hidden>
-          <span class="caption-label">🎙 인식 중</span>
-          <span id="captionText"></span>
-        </div>
-        <div class="ctl-note" id="ctlNote" hidden></div>
-        <p class="answer-hint">
-          편하게 대답하세요. 길게 말해도 좋아요.
-          <button id="kbBtn" class="kb-toggle" type="button">⌨️ 직접 입력</button>
-        </p>
-        <div class="answer-btns">
-          <button id="hintBtn" class="pill-btn pill-light" type="button">💡 힌트</button>
-          <button id="micBtn" class="pill-btn pill-orange" type="button" aria-pressed="false">
-            <span class="mic-ico">🎙️</span><span id="micLabel">대답...</span>
-          </button>
-          <button id="sendBtn" class="pill-btn pill-light" type="button" disabled>✓ 말했어요</button>
-        </div>
-        <div class="text-row" id="textRow" hidden>
-          <input id="textInput" type="text" placeholder="영어/중국어로 입력하거나 한국어로 물어봐도 돼요" autocomplete="off" enterkeyhint="send" />
-          <button id="textSend" class="btn-mini" type="button">보내기</button>
-        </div>
-        <p class="sound-tip" id="soundTip">🔈 소리가 안 들리면 기기 음량/무음모드를 확인해 주세요.</p>
-      </div>
-    </div>
-
-    <footer class="call-toolbar">
-      <button id="muteBtn" class="tool-round" type="button" aria-label="마이크 음소거" aria-pressed="false">🎙️</button>
-      <button id="camBtn" class="tool-round" type="button" aria-label="내 카메라 켜기" aria-pressed="false">📷</button>
-      <button id="endBtn" class="tool-end" type="button" aria-label="통화 종료">📞</button>
-      <button id="nextBtn" class="tool-next" type="button">다음 →</button>
-    </footer>
+    <div id="panelBackdrop" class="panel-backdrop" hidden></div>
   </section>
 
-  <!-- ============================================================ 수업 결과 -->
+  <!-- ============================================================ 수업 후 AI 성적표 -->
   <section id="summary" class="screen summary" hidden>
-    <div class="summary-card">
-      <div class="summary-emoji">🎉</div>
-      <h2 id="summaryTitle">수업 끝!</h2>
-      <p class="summary-sub" id="summarySub"></p>
-      <div class="stars" id="summaryStars"></div>
-      <div class="stat-grid">
-        <div class="stat"><strong id="statTurns">0</strong><span>내가 말한 문장</span></div>
-        <div class="stat"><strong id="statFixes">0</strong><span>고친 표현</span></div>
-        <div class="stat"><strong id="statHints">0</strong><span>힌트 사용</span></div>
-        <div class="stat"><strong id="statTime">0분</strong><span>수업 시간</span></div>
+    <div class="report-wrap">
+      <div id="reportLoading" class="report-loading" hidden>
+        <div class="report-spinner" aria-hidden="true"></div>
+        <h2>선생님이 오늘 수업을 정리하고 있어요…</h2>
+        <p>정확성 · 유창성 · 어휘 · 자연스러움을 분석하는 중</p>
       </div>
-      <p class="summary-note" id="summaryNote"></p>
-      <div class="summary-btns">
-        <button id="againBtn" class="btn-start" type="button">한 번 더</button>
-        <button id="lobbyBtn" class="btn-ghost" type="button">다른 수업 고르기</button>
+
+      <div id="reportBody" class="report-card" hidden>
+        <div class="report-head">
+          <div class="report-emoji" id="reportEmoji">🎉</div>
+          <div class="report-head-text">
+            <h2 id="reportTitle">오늘의 성적표</h2>
+            <p id="reportSub" class="report-sub"></p>
+          </div>
+          <div class="report-overall" id="reportOverall">
+            <div class="overall-ring">
+              <span id="reportOverallScore">0</span><small>점</small>
+            </div>
+            <em id="reportGrade">A</em>
+          </div>
+        </div>
+
+        <div class="summary-stars stars" id="summaryStars"></div>
+
+        <div class="report-chart-row">
+          <div class="radar-box">
+            <svg id="reportRadar" viewBox="0 0 200 200" role="img" aria-label="4영역 점수 레이더 차트"></svg>
+          </div>
+          <div class="score-bars" id="scoreBars"></div>
+        </div>
+
+        <p class="report-summary" id="reportSummary"></p>
+        <div class="report-stats stat-grid" id="reportStats"></div>
+
+        <div class="report-section">
+          <h3>✏️ 오늘의 교정 문장</h3>
+          <div id="reportCorrections" class="report-corrections"></div>
+        </div>
+
+        <div class="report-section mission-next">
+          <h3>🚀 다음 수업 미션</h3>
+          <p id="reportNextMission"></p>
+        </div>
+
+        <div class="report-section flash-section">
+          <h3>🃏 복습 플래시카드 <span id="flashCounter" class="flash-counter"></span></h3>
+          <div id="flashcard" class="flashcard" role="button" tabindex="0" aria-label="카드를 눌러 뜻 보기">
+            <div class="flashcard-inner">
+              <div class="flash-face flash-front">
+                <span class="flash-tag">표현</span>
+                <strong id="flashExpr"></strong>
+                <span class="flash-hint">카드를 탭하면 뜻이 보여요</span>
+              </div>
+              <div class="flash-face flash-back">
+                <span class="flash-tag">뜻 · 예문</span>
+                <strong id="flashMeaning"></strong>
+                <span id="flashExample"></span>
+              </div>
+            </div>
+          </div>
+          <div class="flash-controls">
+            <button id="flashPrev" type="button" class="btn-ghost btn-sm">◀ 이전</button>
+            <button id="flashListen" type="button" class="btn-soft btn-sm">🔊 듣기</button>
+            <button id="flashNext" type="button" class="btn-ghost btn-sm">다음 ▶</button>
+          </div>
+        </div>
+
+        <p class="report-note" id="reportNote" hidden></p>
+
+        <div class="summary-btns">
+          <button id="againBtn" class="btn-start" type="button">한 번 더</button>
+          <button id="lobbyBtn" class="btn-ghost" type="button">다른 수업 고르기</button>
+        </div>
       </div>
     </div>
   </section>
+
+  <!-- ============================================================ 지난 성적표 목록 -->
+  <div id="reportsSheet" class="sheet-backdrop" hidden>
+    <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="reportsSheetTitle">
+      <div class="sheet-head">
+        <h3 id="reportsSheetTitle">📊 지난 성적표</h3>
+        <button id="reportsClose" class="sheet-close" type="button" aria-label="닫기">✕</button>
+      </div>
+      <div id="reportsList" class="reports-list"></div>
+    </div>
+  </div>
 
   <!-- ============================================================ 수업 고르기 시트 -->
   <div id="lessonSheet" class="sheet-backdrop" hidden>

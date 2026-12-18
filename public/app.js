@@ -1,10 +1,11 @@
 /* ============================================================
-   지윤 AI 화상 튜터 — 화면 동작 (v2: 실제 화상수업 UI + MP3 선생님 목소리)
-   - 홈: 프로필 카드 그리드(지윤·채영·태영 + 추가 프로필), 영어/중국어 전환
-   - 수업: 화상통화 프레임 + 공유 말풍선 + 다시 듣기/천천히 + 대답/말했어요 + 통화 툴바
-   - 선생님 목소리: 서버 /api/tts MP3를 단일 <audio>로 재생 (제스처 안에서 미리 잠금 해제)
-     오디오가 실패할 때만 speechSynthesis 로 폴백
-   - 연속 음성인식(continuous + interim) 자막, 20분 타이머, PiP 내 카메라, 학습 기록(localStorage)
+   지윤 AI 화상 튜터 — 화면 동작 (v2.0.0)
+   - 실시간 화상수업 UI + MP3 선생님 목소리(/api/tts)
+   - 손 안 대는 자동 대화(Hands-free): TTS가 끝나면 마이크 자동 시작
+     → MediaRecorder + Web Audio VAD(1.4초 무음 감지) → /api/stt(Groq Whisper)
+     → 실패/미지원 시 브라우저 SpeechRecognition 자동 폴백
+   - 실시간 교정 노트(원어민 표현 + 이유 + 🔊) / 오늘의 교재(Learn→Practice→Apply + 미션 3개)
+   - 수업 종료 시 /api/report → 4영역 AI 성적표 + 복습 플래시카드, localStorage 저장(지난 성적표)
    ============================================================ */
 (function () {
   'use strict';
@@ -13,9 +14,14 @@
   const $ = (id) => document.getElementById(id);
   const STORE_KEY = 'jiyoonTutor.v1';
   const SESSION_MINUTES = 20;
+  const VAD_SILENCE_MS = 1400;
+  const VAD_NO_SPEECH_MS = 9500;
+  const VAD_MAX_MS = 30000;
+  const VAD_SPEECH_RMS = 0.035;
+  const SR_AUTO_SEND_MS = 1500;
 
   // iOS/Safari 오디오 잠금 해제용 짧은 무음 WAV (0.025초)
-  const SILENT_WAV = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YZABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+  const SILENT_WAV = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YZABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
 
   const synth = window.speechSynthesis || null;
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
@@ -36,10 +42,12 @@
     warned: false,
     listening: false,
     wantListening: false,
-    micAutoResume: false,
+    srHandsFree: false,
+    srAutoTimer: null,
     recognition: null,
     finalText: '',
     interimText: '',
+    captionBusy: false,
     cameraOn: false,
     stream: null,
     muted: false,
@@ -54,9 +62,37 @@
     pin: '',
     pinRequired: false,
     pendingStart: null,
+    afterPin: null,
     voices: [],
     classToken: 0,
     sheetProfileId: null,
+    // v2.0
+    handsFree: true,
+    recording: false,
+    recorder: null,
+    recorderSend: false,
+    recChunks: [],
+    sttMime: '',
+    sttBusy: false,
+    sttSending: false,
+    micStream: null,
+    audioCtx: null,
+    analyser: null,
+    vadData: null,
+    vadTimer: null,
+    vadSpoke: false,
+    vadSilenceStart: 0,
+    micLevel: 0,
+    waveRaf: 0,
+    liveNotes: [],
+    missionsDone: [],
+    currentStudentEntry: null,
+    panelTab: 'live',
+    panelOpen: false,
+    report: null,
+    reportCtx: null,
+    sampleAudio: null,
+    sampleToken: 0,
   };
 
   /* ---------------------------------------------------------- 저장소 */
@@ -80,10 +116,12 @@
   store.settings.levelByProfile = store.settings.levelByProfile || {};
   store.settings.customProfiles = Array.isArray(store.settings.customProfiles) ? store.settings.customProfiles : [];
   store.progress = store.progress || {};
+  store.reports = Array.isArray(store.reports) ? store.reports : [];
 
   function saveSettings() {
     store.settings.language = state.language;
     store.settings.profile = state.profileId;
+    store.settings.handsFree = state.handsFree;
     saveStore(store);
   }
 
@@ -148,6 +186,21 @@
     if (state.lessonId === 'free') return D.FREE_TALK[lang];
     return lessonsOf(lang).find((l) => l.id === state.lessonId) || D.FREE_TALK[lang];
   }
+  function normalizeMissionList(lesson) {
+    if (!lesson) return [];
+    const raw = Array.isArray(lesson.missions) ? lesson.missions : [];
+    return raw.map((m) => (typeof m === 'string' ? { text: m, key: '' } : m)).filter((m) => m && m.text).slice(0, 3);
+  }
+  function lessonSteps(lesson) {
+    if (lesson && lesson.steps) return lesson.steps;
+    const phrases = (lesson && lesson.phrases) || [];
+    const entry = (p) => ({ text: p, ko: '' });
+    return {
+      learn: phrases.slice(0, 2).map(entry),
+      practice: phrases.slice(2, 4).map(entry),
+      apply: phrases.slice(4, 6).map(entry),
+    };
+  }
 
   function nextLessonFor(profile, lang) {
     const key = `${profile.id}:${lang}`;
@@ -206,7 +259,6 @@
   function fillName(text, name) {
     return String(text || '').replace(/\{name\}/g, name || '');
   }
-  /** 중국어 수업에서는 이름을 중국어 독음으로 보여 주어 TTS가 자연스럽게 읽게 합니다. */
   function nameForLang(name, lang) {
     if (lang !== 'zh') return name;
     const map = { '지윤': '智允', '채영': '彩英', '태영': '泰英' };
@@ -234,6 +286,28 @@
     el.textContent = text;
     el.hidden = false;
   }
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  function formatDate(iso) {
+    const d = iso ? new Date(iso) : new Date();
+    if (Number.isNaN(d.getTime())) return '';
+    try {
+      return d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch (e) {
+      return d.toISOString().slice(0, 16).replace('T', ' ');
+    }
+  }
+  function gradeOf(score) {
+    const n = Number(score) || 0;
+    if (n >= 92) return { grade: 'A+', emoji: '🏆' };
+    if (n >= 86) return { grade: 'A', emoji: '🎉' };
+    if (n >= 80) return { grade: 'B+', emoji: '😊' };
+    if (n >= 72) return { grade: 'B', emoji: '👍' };
+    if (n >= 62) return { grade: 'C+', emoji: '🌱' };
+    if (n >= 52) return { grade: 'C', emoji: '💪' };
+    return { grade: 'D', emoji: '🌤' };
+  }
 
   /* ---------------------------------------------------------- 홈 렌더 */
   function renderLobby() {
@@ -249,9 +323,17 @@
         : '자기 이름을 누르면 자기 선생님이 나와요 · 채영·태영 A1 / 지윤 A2 · 20분 화상영어';
     }
     const grid = $('profileGrid');
-    if (!grid) return;
-    grid.innerHTML = '';
-    profiles().forEach((p) => grid.appendChild(buildProfileCard(p)));
+    if (grid) {
+      grid.innerHTML = '';
+      profiles().forEach((p) => grid.appendChild(buildProfileCard(p)));
+    }
+    const past = $('pastReportsBtn');
+    if (past) {
+      const count = store.reports.length;
+      past.hidden = count === 0;
+      const c = $('pastReportsCount');
+      if (c) c.textContent = count ? `${count}개` : '';
+    }
   }
 
   function buildProfileCard(p) {
@@ -417,7 +499,19 @@
   }
 
   /* ---------------------------------------------------------- 오디오 잠금 해제 · TTS */
+  function primeAudioContext() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      if (!state.audioCtx) state.audioCtx = new AC();
+      if (state.audioCtx.state === 'suspended') state.audioCtx.resume().catch(() => {});
+    } catch (e) {
+      /* 무시 */
+    }
+  }
+
   function primeAudio() {
+    primeAudioContext();
     const audio = $('ttsAudio');
     if (!audio || state.audioUnlocked) return;
     try {
@@ -477,10 +571,79 @@
     return parts.map((s) => s.trim()).filter(Boolean);
   }
 
-  function setTalking(on) {
+  /* ---------------------------------------------------------- 선생님 상태 · 파형 */
+  function updateTeacherState() {
     const stage = $('teacherStage');
-    if (!stage) return;
-    stage.classList.toggle('is-talking', Boolean(on));
+    const badge = $('teacherStateBadge');
+    const badgeText = $('teacherStateText');
+    let mode = 'idle';
+    let label = '대기 중';
+    if (state.speaking) {
+      mode = 'speaking';
+      label = '말하는 중';
+    } else if (state.busy || state.sttBusy || state.captionBusy) {
+      mode = 'thinking';
+      label = '생각 중...';
+    } else if (state.listening || state.recording) {
+      mode = 'listening';
+      label = '듣고 있어요';
+    }
+    if (stage) {
+      stage.classList.toggle('is-talking', mode === 'speaking');
+      stage.classList.toggle('is-listening', mode === 'listening');
+      stage.classList.toggle('is-thinking', mode === 'thinking');
+    }
+    if (badge) badge.dataset.state = mode;
+    if (badgeText) badgeText.textContent = label;
+  }
+
+  function setTalking(on) {
+    state.speaking = Boolean(on);
+    updateTeacherState();
+  }
+
+  function startWaveLoop() {
+    if (state.waveRaf) return;
+    const bars = Array.prototype.slice.call(document.querySelectorAll('#waveBars i'));
+    if (!bars.length) return;
+    const tick = () => {
+      state.waveRaf = 0;
+      const active = state.inClass && (state.speaking || state.listening || state.recording || state.busy || state.sttBusy);
+      const t = performance.now() / 1000;
+      bars.forEach((bar, i) => {
+        let h = 4;
+        if (state.recording) {
+          const lvl = Math.max(0.08, Math.min(1, state.micLevel || 0));
+          h = 4 + lvl * 22 * (0.55 + 0.45 * Math.abs(Math.sin(t * 9 + i * 0.9)));
+        } else if (state.listening) {
+          h = 5 + Math.abs(Math.sin(t * 5 + i * 0.8)) * 8;
+        } else if (state.speaking) {
+          const env = 0.5 + 0.5 * Math.sin(t * 3.1 + i * 0.35);
+          h = 5 + Math.abs(Math.sin(t * (7 + i * 0.45) + i * 1.3)) * 18 * env + 3;
+        } else if (state.busy || state.sttBusy) {
+          h = 4 + Math.abs(Math.sin(t * 4 + i)) * 5;
+        }
+        bar.style.height = `${Math.max(3, Math.min(26, h)).toFixed(1)}px`;
+      });
+      if (state.inClass && active) {
+        state.waveRaf = requestAnimationFrame(tick);
+      } else if (state.inClass && !active) {
+        // 다음에 활성 상태가 되면 다시 시작할 수 있도록 짧게 쉬고 확인
+        state.waveRaf = setTimeout(() => {
+          state.waveRaf = 0;
+          if (state.inClass && (state.speaking || state.listening || state.recording || state.busy || state.sttBusy)) startWaveLoop();
+        }, 300);
+      }
+    };
+    state.waveRaf = requestAnimationFrame(tick);
+  }
+  function stopWaveLoop() {
+    if (state.waveRaf) {
+      if (typeof state.waveRaf === 'number' && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(state.waveRaf);
+      clearTimeout(state.waveRaf);
+    }
+    state.waveRaf = 0;
+    document.querySelectorAll('#waveBars i').forEach((bar) => { bar.style.height = '4px'; });
   }
 
   function stopSpeaking() {
@@ -505,7 +668,7 @@
         /* 무시 */
       }
     }
-    setTalking(false);
+    updateTeacherState();
   }
 
   /** 오디오(MP3) 재생이 실패했을 때만 쓰는 speechSynthesis 폴백 */
@@ -514,12 +677,12 @@
     const finish = () => {
       if (token !== state.speakToken) return;
       state.speaking = false;
-      setTalking(false);
+      updateTeacherState();
       if (o.onEnd) o.onEnd();
     };
     if (!synth) {
       state.speaking = true;
-      setTalking(true);
+      updateTeacherState();
       setTimeout(finish, Math.min(7000, 900 + String(text).length * 55));
       return;
     }
@@ -532,7 +695,7 @@
     }
     const voice = pickVoice(lang);
     state.speaking = true;
-    setTalking(true);
+    updateTeacherState();
     let index = 0;
     const speakNext = () => {
       if (token !== state.speakToken) return;
@@ -578,11 +741,11 @@
     stopSpeaking();
     const token = state.speakToken;
     state.speaking = true;
-    setTalking(true);
+    updateTeacherState();
 
     if (!clean) {
       state.speaking = false;
-      setTalking(false);
+      updateTeacherState();
       if (o.onEnd) o.onEnd();
       return;
     }
@@ -614,7 +777,7 @@
       finished = true;
       detach();
       state.speaking = false;
-      setTalking(false);
+      updateTeacherState();
       if (o.onEnd) o.onEnd();
     };
     const fallback = () => {
@@ -645,7 +808,352 @@
     }, 12000);
   }
 
+  /** 교정 문장·교재 표현·플래시카드용 짧은 듣기 (수업 흐름/자동 대화에 영향 없음) */
+  function playSample(text, opts) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    primeAudio();
+    const o = opts || {};
+    const lang = o.language || (state.inClass ? state.language : (state.reportCtx && state.reportCtx.language) || state.language);
+    const voiceId = o.voice || (state.inClass ? teacher().id : (state.reportCtx && state.reportCtx.voice) || teacher().id);
+    try {
+      if (state.sampleAudio) {
+        state.sampleAudio.pause();
+        state.sampleAudio.src = '';
+      }
+    } catch (e) { /* 무시 */ }
+    if (state.inClass && state.speaking) stopSpeaking();
+    const token = ++state.sampleToken;
+    const url = `/api/tts?lang=${encodeURIComponent(lang)}&voice=${encodeURIComponent(voiceId)}&text=${encodeURIComponent(clean)}`;
+    try {
+      const a = new Audio(url);
+      a.playsInline = true;
+      state.sampleAudio = a;
+      a.onerror = () => {
+        if (token !== state.sampleToken) return;
+        speakSampleFallback(clean, lang);
+      };
+      const p = a.play();
+      if (p && p.catch) p.catch(() => {
+        if (token !== state.sampleToken) return;
+        speakSampleFallback(clean, lang);
+      });
+    } catch (e) {
+      speakSampleFallback(clean, lang);
+    }
+  }
+  function speakSampleFallback(text, lang) {
+    if (!synth) return;
+    try {
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = lang === 'zh' ? 'zh-CN' : 'en-US';
+      utter.rate = 0.95;
+      synth.cancel();
+      synth.speak(utter);
+    } catch (e) { /* 무시 */ }
+  }
+
   /* ---------------------------------------------------------- 음성인식 (STT) */
+  function pickRecorderMime() {
+    if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
+    const cands = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/ogg;codecs=opus'];
+    for (const m of cands) {
+      try {
+        if (MediaRecorder.isTypeSupported(m)) return m;
+      } catch (e) { /* 무시 */ }
+    }
+    return '';
+  }
+
+  async function ensureMicStream() {
+    if (state.micStream && state.micStream.active) return state.micStream;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('no_media_devices');
+    state.micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    return state.micStream;
+  }
+
+  function releaseMic() {
+    cleanupVad();
+    if (state.micStream) {
+      try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+    }
+    state.micStream = null;
+    state.analyser = null;
+    state.vadData = null;
+    if (state.audioCtx) {
+      try { state.audioCtx.close(); } catch (e) { /* 무시 */ }
+    }
+    state.audioCtx = null;
+    state.micLevel = 0;
+  }
+
+  function cleanupVad() {
+    if (state.vadTimer) {
+      clearInterval(state.vadTimer);
+      state.vadTimer = null;
+    }
+    state.vadSpoke = false;
+    state.vadSilenceStart = 0;
+  }
+
+  function startVadAnalysis() {
+    try {
+      primeAudioContext();
+      if (state.audioCtx && state.micStream && !state.analyser) {
+        const src = state.audioCtx.createMediaStreamSource(state.micStream);
+        state.analyser = state.audioCtx.createAnalyser();
+        state.analyser.fftSize = 1024;
+        state.analyser.smoothingTimeConstant = 0.55;
+        src.connect(state.analyser);
+        state.vadData = new Uint8Array(state.analyser.fftSize);
+      }
+    } catch (e) {
+      state.analyser = null;
+    }
+    cleanupVad();
+    const startedAt = performance.now();
+    state.vadTimer = setInterval(() => {
+      if (!state.recording) {
+        cleanupVad();
+        return;
+      }
+      let level = 0;
+      if (state.analyser && state.vadData) {
+        try {
+          state.analyser.getByteTimeDomainData(state.vadData);
+          let sum = 0;
+          for (let i = 0; i < state.vadData.length; i += 1) {
+            const v = (state.vadData[i] - 128) / 128;
+            sum += v * v;
+          }
+          level = Math.sqrt(sum / state.vadData.length);
+        } catch (e) {
+          level = 0;
+        }
+      }
+      state.micLevel = Math.min(1, level * 4.5);
+      const now = performance.now();
+      if (level > VAD_SPEECH_RMS) {
+        state.vadSpoke = true;
+        state.vadSilenceStart = 0;
+      } else if (state.vadSpoke) {
+        if (!state.vadSilenceStart) state.vadSilenceStart = now;
+        if (now - state.vadSilenceStart >= VAD_SILENCE_MS) {
+          stopRecordingAndSend('vad');
+          return;
+        }
+      } else if (now - startedAt > VAD_NO_SPEECH_MS) {
+        cancelRecording();
+        state.listening = false;
+        renderMic();
+        updateCaption();
+        updateTeacherState();
+        note('잘 안 들렸어요. 🎙️ 대답을 누르거나 ⌨️ 직접 입력으로 말해 보세요.');
+        return;
+      }
+      if (now - startedAt > VAD_MAX_MS) {
+        stopRecordingAndSend('max');
+      }
+    }, 80);
+  }
+
+  async function startHandsFreeListen() {
+    if (!state.inClass || state.muted || state.busy || state.sttBusy || state.sttSending) return;
+    if (state.speaking || state.recording || state.listening) return;
+    const token = state.classToken;
+    if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      startBrowserListening(Boolean(state.handsFree));
+      return;
+    }
+    try {
+      await ensureMicStream();
+      if (token !== state.classToken || !state.inClass || state.muted || state.busy) return;
+      if (state.recording || state.listening) return;
+      const mime = pickRecorderMime();
+      const rec = mime ? new MediaRecorder(state.micStream, { mimeType: mime }) : new MediaRecorder(state.micStream);
+      state.recorder = rec;
+      state.recChunks = [];
+      state.recorderSend = false;
+      state.sttMime = mime || rec.mimeType || 'audio/webm';
+      state.finalText = '';
+      state.interimText = '';
+      state.captionBusy = false;
+      updateCaption();
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) state.recChunks.push(ev.data);
+      };
+      rec.onerror = () => {
+        cleanupVad();
+        state.recording = false;
+        state.listening = false;
+        state.recorderSend = false;
+        renderMic();
+        updateCaption();
+        updateTeacherState();
+        note('녹음에 문제가 있어 브라우저 음성인식으로 들을게요.');
+        startBrowserListening(Boolean(state.handsFree));
+      };
+      rec.onstop = () => {
+        finalizeRecording();
+      };
+      rec.start(250);
+      state.recording = true;
+      state.listening = true;
+      state.vadSpoke = false;
+      state.vadSilenceStart = 0;
+      renderMic();
+      updateCaption();
+      updateTeacherState();
+      note('');
+      startVadAnalysis();
+    } catch (err) {
+      cleanupVad();
+      state.recording = false;
+      state.listening = false;
+      renderMic();
+      updateTeacherState();
+      note('마이크를 켤 수 없어요. 권한을 허용했는지 확인하거나 ⌨️ 직접 입력을 이용해 주세요.');
+      if (SR) startBrowserListening(Boolean(state.handsFree));
+    }
+  }
+
+  function stopRecordingAndSend() {
+    if (!state.recording || !state.recorder) return;
+    state.recorderSend = true;
+    cleanupVad();
+    state.recording = false;
+    state.micLevel = 0;
+    try {
+      if (state.recorder.state !== 'inactive') state.recorder.stop();
+      else finalizeRecording();
+    } catch (e) {
+      finalizeRecording();
+    }
+    renderMic();
+    updateCaption();
+    updateTeacherState();
+  }
+
+  function cancelRecording() {
+    state.recorderSend = false;
+    cleanupVad();
+    state.recording = false;
+    state.listening = false;
+    state.micLevel = 0;
+    state.recChunks = [];
+    const rec = state.recorder;
+    state.recorder = null;
+    if (rec) {
+      try {
+        if (rec.state !== 'inactive') rec.stop();
+      } catch (e) { /* 무시 */ }
+    }
+    renderMic();
+    updateCaption();
+    updateTeacherState();
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('read_failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function finalizeRecording() {
+    cleanupVad();
+    state.recording = false;
+    state.listening = false;
+    state.micLevel = 0;
+    const shouldSend = state.recorderSend;
+    const chunks = state.recChunks;
+    const mime = state.sttMime || 'audio/webm';
+    state.recChunks = [];
+    state.recorder = null;
+    state.recorderSend = false;
+    renderMic();
+    updateTeacherState();
+    if (!shouldSend) {
+      updateCaption();
+      return;
+    }
+    const blob = new Blob(chunks, { type: mime });
+    if (blob.size < 600) {
+      updateCaption();
+      note('잘 안 들렸어요. 다시 한 번 말해 주세요.');
+      return;
+    }
+    await sendAudioToStt(blob);
+  }
+
+  async function sendAudioToStt(blob) {
+    if (state.sttSending) return;
+    state.sttSending = true;
+    state.sttBusy = true;
+    state.captionBusy = true;
+    updateCaption();
+    updateTeacherState();
+    try {
+      const dataUrl = await blobToDataUrl(blob);
+      const res = await fetch('/api/stt', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          audioBase64: dataUrl,
+          mimeType: blob.type || state.sttMime || 'audio/webm',
+          language: state.language,
+        }),
+      });
+      if (res.status === 401) {
+        openPin(() => { state.sttSending = false; state.sttBusy = false; state.captionBusy = false; });
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      state.sttSending = false;
+      state.sttBusy = false;
+      state.captionBusy = false;
+      if (res.ok && data && data.ok && data.text) {
+        state.finalText = String(data.text).trim();
+        state.interimText = '';
+        updateCaption();
+        updateTeacherState();
+        await sleep(120);
+        sendMessage(state.finalText);
+        return;
+      }
+      if (res.ok && data && data.ok && !data.text) {
+        updateCaption();
+        updateTeacherState();
+        note('잘 안 들렸어요. 다시 한 번 말씀해 주세요.');
+        if (state.handsFree && state.inClass && !state.muted) {
+          setTimeout(() => { startHandsFreeListen(); }, 550);
+        }
+        return;
+      }
+      // Groq Whisper 없음/실패 → 브라우저 음성인식으로 자동 폴백
+      updateCaption();
+      updateTeacherState();
+      note('브라우저 음성인식으로 듣고 있어요. 다 말하면 ✓ 말했어요를 눌러 주세요.');
+      if (SR) startBrowserListening(Boolean(state.handsFree));
+      else {
+        note('음성인식을 쓸 수 없어요. ⌨️ 직접 입력으로 이야기해 주세요.');
+        $('textRow').hidden = false;
+        $('kbBtn').classList.add('is-on');
+      }
+    } catch (err) {
+      state.sttSending = false;
+      state.sttBusy = false;
+      state.captionBusy = false;
+      updateCaption();
+      updateTeacherState();
+      note('음성 인식 서버에 연결하지 못했어요. 다시 말하거나 ⌨️ 직접 입력을 이용해 주세요.');
+    }
+  }
+
   function buildRecognition() {
     if (!SR) return null;
     const rec = new SR();
@@ -657,6 +1165,7 @@
     rec.onstart = () => {
       state.listening = true;
       renderMic();
+      updateTeacherState();
       note('');
     };
 
@@ -673,6 +1182,15 @@
       }
       state.interimText = interim;
       updateCaption();
+      if (state.srHandsFree && state.handsFree) {
+        clearTimeout(state.srAutoTimer);
+        state.srAutoTimer = setTimeout(() => {
+          if (!state.listening || state.busy) return;
+          const text = (state.finalText + ' ' + state.interimText).replace(/\s+/g, ' ').trim();
+          stopBrowserRecognition();
+          if (text) sendMessage(text);
+        }, SR_AUTO_SEND_MS);
+      }
     };
 
     rec.onerror = (event) => {
@@ -681,6 +1199,7 @@
         state.wantListening = false;
         state.listening = false;
         renderMic();
+        updateTeacherState();
         note('마이크 권한이 꺼져 있어요. 브라우저 주소창의 자물쇠 아이콘에서 마이크를 허용해 주세요. 대신 ⌨️ 직접 입력으로도 말할 수 있어요.');
       } else if (err === 'audio-capture') {
         note('마이크를 찾지 못했어요. 이어폰 마이크나 기기 마이크를 확인해 주세요.');
@@ -691,11 +1210,12 @@
     };
 
     rec.onend = () => {
-      state.listening = false;
+      state.listening = state.recording;
       renderMic();
+      updateTeacherState();
       if (state.wantListening && state.inClass) {
         setTimeout(() => {
-          if (!state.wantListening || !state.inClass) return;
+          if (!state.wantListening || !state.inClass || state.recording) return;
           try {
             rec.start();
           } catch (e) {
@@ -712,10 +1232,18 @@
     const btn = $('micBtn');
     const label = $('micLabel');
     if (!btn) return;
-    btn.classList.toggle('is-listening', state.listening);
-    btn.setAttribute('aria-pressed', String(state.listening));
+    btn.classList.toggle('is-listening', Boolean(state.listening || state.recording));
+    btn.setAttribute('aria-pressed', String(Boolean(state.listening || state.recording)));
     btn.disabled = state.muted;
-    if (label) label.textContent = state.listening ? '듣는 중…' : '대답...';
+    if (label) label.textContent = (state.listening || state.recording) ? '듣는 중…' : '대답...';
+    updateSendBtn();
+  }
+
+  function updateSendBtn() {
+    const btn = $('sendBtn');
+    if (!btn) return;
+    const hasText = Boolean((state.finalText + ' ' + state.interimText).trim());
+    btn.disabled = !(hasText || state.recording) || state.busy || state.sttBusy || state.sttSending;
   }
 
   function updateMuteUi() {
@@ -729,7 +1257,15 @@
     renderMic();
   }
 
-  function startListening() {
+  function updateHandsFreeUi() {
+    const b = $('handsFreeBtn');
+    if (!b) return;
+    b.classList.toggle('is-on', Boolean(state.handsFree));
+    b.setAttribute('aria-pressed', String(Boolean(state.handsFree)));
+    b.textContent = `🔁 자동 대화 ${state.handsFree ? 'ON' : 'OFF'}`;
+  }
+
+  function startBrowserListening(handsFree) {
     if (!state.inClass || state.muted) return;
     if (!SR) {
       note('이 브라우저는 음성인식을 지원하지 않아요. ⌨️ 직접 입력으로 이야기해 주세요. (아이폰은 Safari, 안드로이드는 Chrome 권장)');
@@ -743,6 +1279,7 @@
     if (!state.recognition) return;
     state.recognition.lang = teacher().lang;
     state.wantListening = true;
+    state.srHandsFree = Boolean(handsFree);
     state.finalText = '';
     state.interimText = '';
     updateCaption();
@@ -753,10 +1290,36 @@
     }
     state.listening = true;
     renderMic();
+    updateTeacherState();
+  }
+
+  function stopBrowserRecognition() {
+    state.wantListening = false;
+    state.srHandsFree = false;
+    if (state.srAutoTimer) {
+      clearTimeout(state.srAutoTimer);
+      state.srAutoTimer = null;
+    }
+    if (state.recognition) {
+      try {
+        state.recognition.stop();
+      } catch (e) {
+        /* 무시 */
+      }
+    }
+    state.listening = state.recording;
+    renderMic();
+    updateTeacherState();
   }
 
   function stopListening(keepText) {
     state.wantListening = false;
+    state.srHandsFree = false;
+    if (state.srAutoTimer) {
+      clearTimeout(state.srAutoTimer);
+      state.srAutoTimer = null;
+    }
+    if (state.recording) cancelRecording();
     if (state.recognition) {
       try {
         state.recognition.stop();
@@ -765,7 +1328,9 @@
       }
     }
     state.listening = false;
+    state.micLevel = 0;
     renderMic();
+    updateTeacherState();
     if (!keepText) {
       state.interimText = '';
       updateCaption();
@@ -775,20 +1340,29 @@
   function updateCaption() {
     const box = $('liveCaption');
     const textEl = $('captionText');
+    const labelEl = $('captionLabel');
     if (!box || !textEl) return;
     const finalText = state.finalText.trim();
     const interim = state.interimText.trim();
     const hasText = Boolean(finalText || interim);
-    if (!state.listening && !hasText) {
+    if (state.captionBusy) {
+      box.hidden = false;
+      if (labelEl) labelEl.textContent = '🎧 듣는 중';
+      textEl.innerHTML = '<span class="ghost-text">말씀하신 내용을 정확하게 받아 적는 중이에요…</span>';
+      updateSendBtn();
+      return;
+    }
+    if (!state.listening && !state.recording && !hasText) {
       box.hidden = true;
     } else {
       box.hidden = false;
+      if (labelEl) labelEl.textContent = state.recording ? '🎙 말하는 중' : '🎙 인식 중';
       const pieces = [];
       if (finalText) pieces.push(escapeHtml(finalText));
       if (interim) pieces.push(`<span class="ghost-text">${escapeHtml(interim)}</span>`);
       textEl.innerHTML = pieces.length ? pieces.join(' ') : '<span class="ghost-text">이제 편하게 말해 보세요…</span>';
     }
-    $('sendBtn').disabled = !hasText || state.busy;
+    updateSendBtn();
   }
 
   /* ---------------------------------------------------------- 대화 기록 · 공유 카드 */
@@ -841,6 +1415,159 @@
     el.scrollTop = 0;
   }
 
+  /* ---------------------------------------------------------- 우측 패널: 실시간 교정 · 오늘의 교재 */
+  function setPanelTab(tab) {
+    state.panelTab = tab === 'lesson' ? 'lesson' : 'live';
+    const live = state.panelTab === 'live';
+    const tabLive = $('tabLive');
+    const tabLesson = $('tabLesson');
+    if (tabLive) {
+      tabLive.classList.toggle('is-active', live);
+      tabLive.setAttribute('aria-selected', String(live));
+    }
+    if (tabLesson) {
+      tabLesson.classList.toggle('is-active', !live);
+      tabLesson.setAttribute('aria-selected', String(!live));
+    }
+    if ($('paneLive')) $('paneLive').hidden = !live;
+    if ($('paneLesson')) $('paneLesson').hidden = live;
+  }
+
+  function openPanel(tab) {
+    if (tab) setPanelTab(tab);
+    state.panelOpen = true;
+    const panel = $('studyPanel');
+    if (panel) panel.classList.add('is-open');
+    const bd = $('panelBackdrop');
+    if (bd) bd.hidden = false;
+  }
+  function closePanel() {
+    state.panelOpen = false;
+    const panel = $('studyPanel');
+    if (panel) panel.classList.remove('is-open');
+    const bd = $('panelBackdrop');
+    if (bd) bd.hidden = true;
+  }
+
+  function renderLiveNotes() {
+    const wrap = $('liveList');
+    const empty = $('liveEmpty');
+    const count = $('liveCount');
+    if (count) count.textContent = String(state.liveNotes.length);
+    if (!wrap || !empty) return;
+    wrap.innerHTML = '';
+    if (!state.liveNotes.length) {
+      empty.hidden = false;
+      return;
+    }
+    empty.hidden = true;
+    state.liveNotes.forEach((n) => {
+      const card = document.createElement('div');
+      card.className = 'live-note-card';
+      card.innerHTML = `
+        <div class="note-said"><span class="note-label">내가 한 말</span><span class="note-text">${escapeHtml(n.said)}</span></div>
+        <div class="note-arrow" aria-hidden="true">↓</div>
+        <div class="note-natural"><span class="note-label">원어민 표현</span><strong>${escapeHtml(n.natural)}</strong></div>
+        ${n.reason ? `<p class="note-reason">${escapeHtml(n.reason)}</p>` : ''}
+        <button class="note-listen" type="button">🔊 듣기</button>`;
+      card.querySelector('.note-listen').addEventListener('click', () => playSample(n.natural));
+      wrap.appendChild(card);
+    });
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+
+  function renderLessonPanel() {
+    const lesson = currentLessonObj();
+    const lang = state.language;
+    const titleEl = $('lessonPanelTitle');
+    const subEl = $('lessonPanelSub');
+    if (titleEl) titleEl.textContent = lessonTitle(lang, lesson);
+    if (subEl) subEl.textContent = lesson.subtitle || '';
+
+    const stepsWrap = $('lessonSteps');
+    if (stepsWrap) {
+      stepsWrap.innerHTML = '';
+      const steps = lessonSteps(lesson);
+      const defs = [
+        { key: 'learn', label: 'Learn · 핵심 표현', emoji: '📘' },
+        { key: 'practice', label: 'Practice · 문장 연습', emoji: '✏️' },
+        { key: 'apply', label: 'Apply · 실전 말하기', emoji: '🎯' },
+      ];
+      defs.forEach((def) => {
+        const items = Array.isArray(steps[def.key]) ? steps[def.key] : [];
+        if (!items.length) return;
+        const block = document.createElement('div');
+        block.className = 'step-block';
+        block.innerHTML = `<div class="step-title">${def.emoji} ${escapeHtml(def.label)}</div>`;
+        items.forEach((it) => {
+          const text = typeof it === 'string' ? it : it.text;
+          const ko = typeof it === 'string' ? '' : it.ko;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'phrase-chip';
+          btn.innerHTML = `<span class="phrase-text">${escapeHtml(text)}${ko ? `<small>${escapeHtml(ko)}</small>` : ''}</span><span class="phrase-listen" aria-hidden="true">🔊</span>`;
+          btn.addEventListener('click', () => playSample(text));
+          block.appendChild(btn);
+        });
+        stepsWrap.appendChild(block);
+      });
+    }
+
+    const mWrap = $('missionList');
+    const missions = normalizeMissionList(lesson);
+    const mCount = $('missionCount');
+    if (mCount) mCount.textContent = `${state.missionsDone.length}/${missions.length}`;
+    if (mWrap) {
+      mWrap.innerHTML = '';
+      missions.forEach((m, i) => {
+        const idx = i + 1;
+        const done = state.missionsDone.includes(idx);
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'mission-item' + (done ? ' is-done' : '');
+        item.innerHTML = `<span class="mission-check" aria-hidden="true">${done ? '✅' : '⬜'}</span>` +
+          `<span class="mission-text">${escapeHtml(m.text)}${m.key ? `<small>“${escapeHtml(m.key)}”</small>` : ''}</span>`;
+        item.addEventListener('click', () => {
+          if (state.missionsDone.includes(idx)) {
+            state.missionsDone = state.missionsDone.filter((n) => n !== idx);
+            renderLessonPanel();
+          } else {
+            markMissionDone(idx);
+          }
+        });
+        mWrap.appendChild(item);
+      });
+    }
+  }
+
+  function markMissionDone(idx) {
+    if (!idx || state.missionsDone.includes(idx)) return;
+    const missions = normalizeMissionList(currentLessonObj());
+    if (idx < 1 || idx > missions.length) return;
+    state.missionsDone.push(idx);
+    renderLessonPanel();
+    toast(`미션 ${idx} 완료! 🎉 “${missions[idx - 1].key || missions[idx - 1].text}” 잘 썼어요`, 2400);
+  }
+
+  function localMissionHit(text) {
+    const lower = String(text || '').toLowerCase();
+    if (!lower) return 0;
+    const missions = normalizeMissionList(currentLessonObj());
+    for (let i = 0; i < missions.length; i += 1) {
+      const idx = i + 1;
+      if (state.missionsDone.includes(idx)) continue;
+      const key = String(missions[i].key || '').trim().toLowerCase();
+      if (!key) continue;
+      if (/[\u4e00-\u9fff]/.test(key)) {
+        if (lower.includes(key)) return idx;
+      } else {
+        const re = new RegExp(`(^|[^a-z])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z]|$)`, 'i');
+        if (re.test(lower)) return idx;
+      }
+    }
+    return 0;
+  }
+
   /* ---------------------------------------------------------- 수업 시작/종료 */
   function beginClassFor(profileId) {
     primeAudio();
@@ -848,10 +1575,21 @@
     saveSettings();
     if (state.pinRequired && !state.pin) {
       state.pendingStart = profileId;
-      openPin();
+      openPin(null);
       return;
     }
     startClass();
+  }
+
+  function onTeacherFinished() {
+    if (!state.inClass) return;
+    if (state.handsFree && !state.muted && !state.busy) {
+      setTimeout(() => {
+        if (!state.inClass || !state.handsFree || state.muted || state.busy) return;
+        if (state.speaking || state.listening || state.recording) return;
+        startHandsFreeListen();
+      }, 380);
+    }
   }
 
   function startClass() {
@@ -873,6 +1611,9 @@
     state.shareCurrentText = '';
     state.hintUsedForTurn = false;
     state.busy = false;
+    state.sttBusy = false;
+    state.sttSending = false;
+    state.captionBusy = false;
     state.remaining = SESSION_MINUTES * 60;
     state.timerPaused = false;
     state.warned = false;
@@ -880,6 +1621,25 @@
     state.interimText = '';
     state.speaking = false;
     state.muted = false;
+    state.listening = false;
+    state.recording = false;
+    state.wantListening = false;
+    state.srHandsFree = false;
+    state.recorder = null;
+    state.recorderSend = false;
+    state.recChunks = [];
+    state.liveNotes = [];
+    state.missionsDone = [];
+    state.currentStudentEntry = null;
+    state.report = null;
+    state.startedAt = Date.now();
+    state.lastTurnAt = 0;
+    stopWaveLoop();
+    stopSpeaking();
+    cancelRecording();
+    if (state.recognition) {
+      try { state.recognition.abort ? state.recognition.abort() : state.recognition.stop(); } catch (e) { /* 무시 */ }
+    }
 
     // 수업 화면 세팅
     $('lessonTitle').textContent = lessonTitle(lang, lesson);
@@ -896,19 +1656,29 @@
     note('');
     updateMuteUi();
     updateCaption();
+    updateHandsFreeUi();
     $('timerText').textContent = formatTime(state.remaining);
     $('progressFill').style.width = '0%';
     $('timerChip').classList.remove('is-paused', 'is-low');
     $('textRow').hidden = true;
     $('kbBtn').classList.remove('is-on');
     $('soundTip').classList.remove('is-alert');
+    $('reportLoading').hidden = true;
+    $('reportBody').hidden = true;
+    closePanel();
+    setPanelTab('live');
+    renderLiveNotes();
+    renderLessonPanel();
     stopCamera();
 
     $('lobby').hidden = true;
     $('summary').hidden = true;
     $('classroom').hidden = false;
+    window.scrollTo(0, 0);
 
     startTimer();
+    startWaveLoop();
+    updateTeacherState();
     saveSettings();
 
     const greeting = fillName(t.greeting, nameForLang(profile.name, lang));
@@ -922,9 +1692,7 @@
     playTeacher(spoken, {
       onEnd: () => {
         if (token !== state.classToken) return;
-        if (!state.listening && !state.muted) {
-          note('🎙️ 대답을 누르고 편하게 말해 보세요. 다 말했으면 ✓ 말했어요를 눌러요.');
-        }
+        onTeacherFinished();
       },
     });
   }
@@ -977,15 +1745,25 @@
     clearInterval(state.timerId);
     stopSpeaking();
     stopListening(false);
+    cancelRecording();
+    releaseMic();
     stopCamera();
+    stopWaveLoop();
+    closePanel();
     state.listening = false;
+    state.recording = false;
+    state.busy = false;
+    state.sttBusy = false;
+    state.sttSending = false;
     renderMic();
+    updateTeacherState();
 
     const profile = currentProfile();
     const lang = state.language;
     const t = teacherFor(profile, lang);
     const lesson = currentLessonObj();
-    const elapsedMin = Math.max(1, Math.round((SESSION_MINUTES * 60 - Math.max(0, state.remaining)) / 60));
+    const elapsedSec = Math.max(1, SESSION_MINUTES * 60 - Math.max(0, state.remaining));
+    const elapsedMin = Math.max(1, Math.round(elapsedSec / 60));
     const stars = Math.max(1, Math.min(5, 1 + Math.floor(state.turns / 3) + (state.fixes === 0 && state.turns >= 3 ? 1 : 0)));
     recordProgress(stars);
 
@@ -996,20 +1774,403 @@
       saveStore(store);
     }
 
+    const meta = {
+      profileId: profile.id,
+      profileName: profile.name,
+      language: lang,
+      teacherName: t.nameKo || t.name,
+      teacherId: t.id,
+      lessonTitle: lessonTitle(lang, lesson),
+      durationSec: elapsedSec,
+      elapsedMin,
+      turns: state.turns,
+      fixes: state.fixes,
+      hints: state.hints,
+      stars,
+      at: new Date().toISOString(),
+      review: false,
+    };
+
+    const payload = {
+      language: lang,
+      level: profileLevel(profile),
+      studentName: nameForLang(profile.name, lang),
+      lesson: {
+        title: lesson.title,
+        subtitle: lesson.subtitle || '',
+        phrases: lesson.phrases || [],
+        missions: normalizeMissionList(lesson),
+        steps: lessonSteps(lesson),
+      },
+      history: state.history.slice(-40).map((h) => {
+        const item = { role: h.role, text: h.text };
+        if (h.role === 'student' && h.better) {
+          item.better = h.better;
+          item.reason_ko = h.reason_ko || '';
+        }
+        return item;
+      }),
+      durationSec: elapsedSec,
+    };
+
     $('classroom').hidden = true;
     $('summary').hidden = false;
-    $('summaryTitle').textContent = reason === 'time' ? '20분 수업 완료!' : '수업 끝!';
-    $('summarySub').textContent = `${t.nameKo || t.name} · ${lessonTitle(lang, lesson)} · ${profile.name}`;
+    $('reportLoading').hidden = false;
+    $('reportBody').hidden = true;
+    window.scrollTo(0, 0);
+    requestReport(payload, meta);
+  }
+
+  async function requestReport(payload, meta) {
+    let data = null;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 35000);
+      let res;
+      try {
+        res = await fetch('/api/report', {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify(payload),
+          signal: ctrl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (res.status === 401) {
+        openPin(() => requestReport(payload, meta));
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      data = await res.json().catch(() => null);
+      if (!data || !data.ok) throw new Error('bad_report');
+    } catch (err) {
+      data = clientFallbackReport(payload);
+    }
+    if (!data.scores) data = clientFallbackReport(payload);
+    renderReport(data, meta, { review: Boolean(meta.review) });
+    if (!meta.review) saveReport(meta, data);
+  }
+
+  /** 서버에도 닿지 못했을 때 화면이 절대 멈추지 않도록 만드는 간단한 기본 성적표 */
+  function clientFallbackReport(payload) {
+    const history = Array.isArray(payload.history) ? payload.history : [];
+    const turns = history.filter((h) => h.role === 'student' && h.text).length;
+    const texts = history.filter((h) => h.role === 'student' && h.text).map((h) => h.text);
+    const all = texts.join(' ').toLowerCase();
+    const phrases = (payload.lesson && payload.lesson.phrases) || [];
+    let hits = 0;
+    phrases.forEach((p) => { if (String(p || '').toLowerCase() && all.includes(String(p).toLowerCase())) hits += 1; });
+    const corrections = [];
+    history.forEach((h) => {
+      if (h.role === 'student' && h.better && corrections.length < 5) {
+        corrections.push({ said: h.text, better: h.better, reason_ko: h.reason_ko || '더 자연스러운 표현이에요.' });
+      }
+    });
+    const base = turns === 0 ? 58 : Math.min(92, 60 + turns * 3 + hits * 4);
+    const scores = turns === 0
+      ? { accuracy: 60, fluency: 55, vocabulary: 55, naturalness: 62, overall: 58 }
+      : { accuracy: base, fluency: Math.min(95, base + 2), vocabulary: Math.min(95, base + 3), naturalness: Math.min(95, base + 1), overall: base };
+    const steps = payload.lesson && payload.lesson.steps;
+    const keys = [];
+    const push = (expr, meaning, example) => {
+      const e = String(expr || '').trim();
+      if (!e || keys.some((k) => k.expr.toLowerCase() === e.toLowerCase()) || keys.length >= 4) return;
+      keys.push({ expr: e, meaning_ko: meaning || '', example: example || '' });
+    };
+    if (steps) {
+      ['learn', 'practice', 'apply'].forEach((k) => (steps[k] || []).forEach((it) => push(it.text, it.ko, '')));
+    }
+    phrases.forEach((p) => push(p, '', ''));
+    ['Can you say that again?', 'That sounds great!', 'How was your day?'].forEach((e) => {
+      if (keys.length < 3) push(e, '', '');
+    });
+    const missions = (payload.lesson && payload.lesson.missions) || [];
+    return {
+      ok: true,
+      scores,
+      summary_ko: turns
+        ? `${payload.studentName}님이 오늘 ${turns}번 말했어요. ${hits > 0 ? `오늘 배운 표현을 ${hits}개나 써 줬어요.` : '한 문장 한 문장 차근차근 잘 이어 갔어요.'} 복습 카드로 오늘의 표현을 한 번 더 익혀 봐요.`
+        : `${payload.studentName}님은 오늘 선생님 말을 듣고 수업을 시작했어요. 다음에는 짧은 한 문장이라도 말해 보면 성적표가 훨씬 풍부해져요.`,
+      corrections,
+      key_expressions: keys,
+      next_mission_ko: missions.length ? `${missions[0].text}${missions[0].key ? ` (“${missions[0].key}” 표현 꼭 쓰기)` : ''}` : '다음 수업에서 오늘 배운 표현으로 한 문장 더 길게 말해 보세요.',
+      source: 'client-fallback',
+      degraded: true,
+      note: '서버에 연결하지 못해 기기에서 간단히 정리한 성적표예요.',
+    };
+  }
+
+  /* ---------------------------------------------------------- 성적표 렌더 */
+  function saveReport(meta, data) {
+    const entry = {
+      id: 'r' + Date.now(),
+      at: meta.at || new Date().toISOString(),
+      profileId: meta.profileId,
+      profileName: meta.profileName,
+      language: meta.language,
+      teacherName: meta.teacherName,
+      teacherId: meta.teacherId,
+      lessonTitle: meta.lessonTitle,
+      durationSec: meta.durationSec,
+      turns: meta.turns,
+      fixes: meta.fixes,
+      hints: meta.hints,
+      stars: meta.stars,
+      report: {
+        scores: data.scores,
+        summary_ko: data.summary_ko,
+        corrections: data.corrections || [],
+        key_expressions: data.key_expressions || [],
+        next_mission_ko: data.next_mission_ko,
+        source: data.source,
+        degraded: Boolean(data.degraded),
+        note: data.note || '',
+      },
+    };
+    const prevReports = (store.reports || []).filter((r) => r && r.id !== entry.id);
+    store.reports = [entry].concat(prevReports).slice(0, 30);
+    saveStore(store);
+    renderLobby();
+  }
+
+  function renderRadar(scores) {
+    const svg = $('reportRadar');
+    if (!svg) return;
+    svg.setAttribute('viewBox', '0 0 220 210');
+    const cx = 110;
+    const cy = 106;
+    const R = 58;
+    const axes = [
+      { key: 'accuracy', label: '정확성', ang: -Math.PI / 2 },
+      { key: 'fluency', label: '유창성', ang: 0 },
+      { key: 'vocabulary', label: '어휘', ang: Math.PI / 2 },
+      { key: 'naturalness', label: '자연성', ang: Math.PI },
+    ];
+    const pt = (ang, r) => [cx + Math.cos(ang) * r, cy + Math.sin(ang) * r];
+    const clamp = (v) => Math.max(0, Math.min(100, Number(v) || 0));
+    let html = '';
+    [0.25, 0.5, 0.75, 1].forEach((f) => {
+      const pts = axes.map((a) => pt(a.ang, R * f).map((n) => n.toFixed(1)).join(',')).join(' ');
+      html += `<polygon points="${pts}" fill="none" stroke="#d9e8e6" stroke-width="1" />`;
+    });
+    axes.forEach((a) => {
+      const [x, y] = pt(a.ang, R);
+      html += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#d9e8e6" stroke-width="1" />`;
+    });
+    const dataPts = axes.map((a) => pt(a.ang, (R * clamp(scores[a.key])) / 100).map((n) => n.toFixed(1)).join(',')).join(' ');
+    html += `<polygon points="${dataPts}" fill="rgba(255,106,69,0.26)" stroke="#ff6a45" stroke-width="2.5" stroke-linejoin="round" />`;
+    axes.forEach((a) => {
+      const [x, y] = pt(a.ang, (R * clamp(scores[a.key])) / 100);
+      html += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.6" fill="#ff6a45" stroke="#fff" stroke-width="1.5" />`;
+    });
+    axes.forEach((a) => {
+      const [x, y] = pt(a.ang, R + 16);
+      const anchor = a.ang === 0 ? 'start' : a.ang === Math.PI ? 'end' : 'middle';
+      const dy = a.ang === -Math.PI / 2 ? -2 : (a.ang === Math.PI / 2 ? 10 : 3);
+      html += `<text x="${x.toFixed(1)}" y="${(y + dy).toFixed(1)}" text-anchor="${anchor}" font-size="10.5" font-weight="800" fill="#284e58">${a.label}</text>`;
+    });
+    svg.innerHTML = html;
+  }
+
+  function renderScoreBars(scores) {
+    const wrap = $('scoreBars');
+    if (!wrap) return;
+    const defs = [
+      { key: 'accuracy', label: '정확성', emoji: '🎯' },
+      { key: 'fluency', label: '유창성', emoji: '💬' },
+      { key: 'vocabulary', label: '어휘', emoji: '📚' },
+      { key: 'naturalness', label: '자연스러움', emoji: '🌿' },
+    ];
+    wrap.innerHTML = '';
+    defs.forEach((d) => {
+      const v = Math.max(0, Math.min(100, Math.round(Number(scores[d.key]) || 0)));
+      const row = document.createElement('div');
+      row.className = 'score-row';
+      row.innerHTML = `<div class="score-row-head"><span>${d.emoji} ${d.label}</span><strong>${v}</strong></div>` +
+        `<div class="score-track"><div class="score-fill" style="width:${v}%"></div></div>`;
+      wrap.appendChild(row);
+    });
+  }
+
+  function renderReport(data, meta, opts) {
+    const review = Boolean(opts && opts.review);
+    const scores = data.scores || { accuracy: 0, fluency: 0, vocabulary: 0, naturalness: 0, overall: 0 };
+    const overall = Math.round(Number(scores.overall) || ((Number(scores.accuracy) || 0) + (Number(scores.fluency) || 0) + (Number(scores.vocabulary) || 0) + (Number(scores.naturalness) || 0)) / 4);
+    const g = gradeOf(overall);
+    const stars = Math.max(1, Math.min(5, Math.round(overall / 20)));
+
+    state.reportCtx = { language: meta.language || state.language, voice: meta.teacherId || teacher().id };
+    state.report = {
+      data,
+      meta,
+      review,
+      flash: {
+        cards: Array.isArray(data.key_expressions) ? data.key_expressions : [],
+        idx: 0,
+        flipped: false,
+      },
+    };
+
+    $('summary').hidden = false;
+    $('reportLoading').hidden = true;
+    $('reportBody').hidden = false;
+    $('reportEmoji').textContent = review ? '📊' : g.emoji;
+    $('reportTitle').textContent = review ? '지난 성적표' : (meta.reason === 'time' ? '20분 수업 성적표!' : '오늘의 성적표');
+    const dateText = meta.dateText || formatDate(meta.at);
+    $('reportSub').textContent = `${meta.teacherName || ''} · ${meta.lessonTitle || ''} · ${meta.profileName || ''}${dateText ? ` · ${dateText}` : ''}`;
+    $('reportOverallScore').textContent = String(overall);
+    $('reportGrade').textContent = g.grade;
+    $('reportOverall').dataset.grade = g.grade;
     $('summaryStars').innerHTML = Array.from({ length: 5 }, (_, i) => (i < stars ? '⭐' : '<span class="off">⭐</span>')).join('');
-    $('statTurns').textContent = String(state.turns);
-    $('statFixes').textContent = String(state.fixes);
-    $('statHints').textContent = String(state.hints);
-    $('statTime').textContent = `${elapsedMin}분`;
-    $('summaryNote').textContent = state.turns === 0
-      ? '다음에는 🎙️ 대답을 눌러 한 문장이라도 이야기해 보세요. 선생님이 기다리고 있어요.'
-      : state.fixes > 0
-      ? `오늘 고친 표현 ${state.fixes}개를 다음 수업에서 다시 써 보면 실력이 쌓여요.`
-      : '오늘 문장이 아주 자연스러웠어요. 내일은 조금 더 길게 말해 볼까요?';
+
+    renderRadar({ ...scores, overall });
+    renderScoreBars(scores);
+    $('reportSummary').textContent = data.summary_ko || '';
+
+    const stats = $('reportStats');
+    if (stats) {
+      stats.innerHTML = `
+        <div class="stat"><strong id="statTurns">${meta.turns != null ? meta.turns : 0}</strong><span>내가 말한 문장</span></div>
+        <div class="stat"><strong id="statFixes">${meta.fixes != null ? meta.fixes : 0}</strong><span>고친 표현</span></div>
+        <div class="stat"><strong id="statHints">${meta.hints != null ? meta.hints : 0}</strong><span>힌트 사용</span></div>
+        <div class="stat"><strong id="statTime">${meta.elapsedMin || Math.max(1, Math.round((meta.durationSec || 0) / 60))}분</strong><span>수업 시간</span></div>`;
+    }
+
+    const corrWrap = $('reportCorrections');
+    if (corrWrap) {
+      corrWrap.innerHTML = '';
+      const list = Array.isArray(data.corrections) ? data.corrections : [];
+      if (!list.length) {
+        const empty = document.createElement('p');
+        empty.className = 'report-empty';
+        empty.textContent = '오늘은 큰 교정 없이 자연스러웠어요! 👏';
+        corrWrap.appendChild(empty);
+      } else {
+        list.forEach((c) => {
+          const card = document.createElement('div');
+          card.className = 'corr-card';
+          card.innerHTML = `
+            <div class="corr-said"><span class="note-label">내가 한 말</span><span>${escapeHtml(c.said || '')}</span></div>
+            <div class="corr-arrow" aria-hidden="true">↓</div>
+            <div class="corr-better"><span class="note-label">원어민 표현</span><strong>${escapeHtml(c.better || '')}</strong></div>
+            ${c.reason_ko ? `<p class="corr-reason">${escapeHtml(c.reason_ko)}</p>` : ''}
+            <button class="note-listen" type="button">🔊 듣기</button>`;
+          card.querySelector('.note-listen').addEventListener('click', () => playSample(c.better));
+          corrWrap.appendChild(card);
+        });
+      }
+    }
+
+    $('reportNextMission').textContent = data.next_mission_ko || '';
+    renderFlashcard();
+
+    const noteEl = $('reportNote');
+    if (noteEl) {
+      if (data.degraded) {
+        noteEl.hidden = false;
+        noteEl.textContent = data.note || '기본 분석으로 만든 성적표예요.';
+      } else {
+        noteEl.hidden = true;
+        noteEl.textContent = '';
+      }
+    }
+
+    const again = $('againBtn');
+    const lobby = $('lobbyBtn');
+    if (again) again.hidden = review;
+    if (lobby) lobby.textContent = review ? '홈으로' : '다른 수업 고르기';
+    window.scrollTo(0, 0);
+  }
+
+  function renderFlashcard() {
+    if (!state.report) return;
+    const f = state.report.flash;
+    const card = $('flashcard');
+    if (!card) return;
+    const cards = f.cards;
+    if (!cards.length) {
+      $('flashExpr').textContent = '';
+      $('flashMeaning').textContent = '';
+      $('flashExample').textContent = '';
+      $('flashCounter').textContent = '';
+      return;
+    }
+    if (f.idx >= cards.length) f.idx = 0;
+    if (f.idx < 0) f.idx = cards.length - 1;
+    const c = cards[f.idx];
+    $('flashExpr').textContent = c.expr || '';
+    $('flashMeaning').textContent = c.meaning_ko || '';
+    $('flashExample').textContent = c.example || '';
+    $('flashCounter').textContent = `${f.idx + 1} / ${cards.length}`;
+    card.classList.toggle('is-flipped', Boolean(f.flipped));
+  }
+
+  function flipFlashcard() {
+    if (!state.report || !state.report.flash.cards.length) return;
+    state.report.flash.flipped = !state.report.flash.flipped;
+    renderFlashcard();
+  }
+  function moveFlashcard(delta) {
+    if (!state.report || !state.report.flash.cards.length) return;
+    const f = state.report.flash;
+    f.idx = (f.idx + delta + f.cards.length) % f.cards.length;
+    f.flipped = false;
+    renderFlashcard();
+  }
+  function listenFlashcard() {
+    if (!state.report || !state.report.flash.cards.length) return;
+    const c = state.report.flash.cards[state.report.flash.idx];
+    if (c) playSample(c.expr);
+  }
+
+  /* ---------------------------------------------------------- 지난 성적표 */
+  function openReportsSheet() {
+    renderReportsList();
+    $('reportsSheet').hidden = false;
+  }
+  function closeReportsSheet() {
+    $('reportsSheet').hidden = true;
+  }
+  function renderReportsList() {
+    const wrap = $('reportsList');
+    if (!wrap) return;
+    wrap.innerHTML = '';
+    const list = store.reports || [];
+    if (!list.length) {
+      wrap.innerHTML = '<p class="report-empty">아직 저장된 성적표가 없어요. 첫 수업을 끝내면 여기에 쌓여요!</p>';
+      return;
+    }
+    list.forEach((entry) => {
+      const rep = entry.report || {};
+      const scores = rep.scores || {};
+      const overall = Math.round(Number(scores.overall) || 0);
+      const g = gradeOf(overall);
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'report-list-item';
+      b.innerHTML = `
+        <div class="rli-left">
+          <strong>${escapeHtml(entry.lessonTitle || '수업')}</strong>
+          <span>${escapeHtml(entry.profileName || '')} · ${escapeHtml(formatDate(entry.at))}</span>
+        </div>
+        <div class="rli-score">
+          <strong>${overall}<small>점</small></strong>
+          <em>${g.grade}</em>
+        </div>`;
+      b.addEventListener('click', () => {
+        closeReportsSheet();
+        $('lobby').hidden = true;
+        $('classroom').hidden = true;
+        renderReport(rep, {
+          ...entry,
+          elapsedMin: Math.max(1, Math.round((entry.durationSec || 0) / 60)),
+          dateText: formatDate(entry.at),
+          review: true,
+        }, { review: true });
+      });
+      wrap.appendChild(b);
+    });
   }
 
   /* ---------------------------------------------------------- AI 대화 */
@@ -1028,9 +2189,15 @@
       level: profileLevel(profile),
       studentName: nameForLang(profile.name, state.language),
       teacherName: t.aiName || t.name,
-      lesson: { title: lesson.title, subtitle: lesson.subtitle, phrases: lesson.phrases || [] },
+      lesson: {
+        title: lesson.title,
+        subtitle: lesson.subtitle,
+        phrases: lesson.phrases || [],
+        missions: normalizeMissionList(lesson),
+      },
       hintUsed: state.hintUsedForTurn,
-      history: state.history.slice(-12),
+      missionsDone: state.missionsDone.slice(),
+      history: state.history.slice(-12).map((h) => ({ role: h.role, text: h.text })),
       message: text,
     };
     if (opts && opts.next) payload.action = 'next';
@@ -1042,7 +2209,9 @@
     });
 
     if (res.status === 401) {
-      openPin();
+      openPin(() => {
+        if (state.inClass) askTeacher(text, opts).then((data) => applyReply(data, text)).catch(() => {});
+      });
       throw new Error('pin_required');
     }
     const data = await res.json().catch(() => ({}));
@@ -1072,32 +2241,35 @@
       state.shareCurrentText = '';
     }
 
+    let studentEntry = null;
     if (!isNext) {
       addHistoryBubble('student', text);
       state.turns += 1;
-      state.history.push({ role: 'student', text });
+      studentEntry = { role: 'student', text };
+      state.history.push(studentEntry);
     }
+    state.currentStudentEntry = studentEntry;
 
     // 선생님 목소리를 마이크가 듣지 않도록 잠시 인식을 멈춥니다.
-    const wasListening = state.wantListening;
-    state.micAutoResume = wasListening && !state.muted;
     stopListening(false);
     state.finalText = '';
     state.interimText = '';
     if ($('textInput')) $('textInput').value = '';
     updateCaption();
     note('');
+    updateTeacherState();
 
     const typing = addTyping();
 
     try {
       const data = await askTeacher(isNext ? '(next question)' : text, { next: isNext });
       typing.remove();
-      applyReply(data, text);
+      applyReply(data, text, { isNext });
     } catch (err) {
       typing.remove();
       state.busy = false;
       updateCaption();
+      updateTeacherState();
       if (err && err.message === 'pin_required') {
         note('수업 PIN을 입력하면 다시 이야기할 수 있어요.');
         return;
@@ -1106,13 +2278,14 @@
     }
   }
 
-  function applyReply(data) {
+  function applyReply(data, studentText, opts) {
+    const o = opts || {};
     const reply = String(data.reply || '').trim();
     const praise = String(data.praise || '').trim();
     const correction = String(data.correction || '').trim();
     const hint = String(data.hint || '').trim();
+    const paraphrase = data.paraphrase && data.paraphrase.natural ? data.paraphrase : null;
 
-    // 이전 선생님 말은 보낼 때 이미 기록으로 내렸습니다. 새 말을 공유 카드에 크게 보여 줍니다.
     const tagEl = $('shareTag');
     const showTag = praise && reply.toLowerCase().indexOf(praise.toLowerCase()) === -1;
     if (showTag) {
@@ -1124,12 +2297,38 @@
     setShareText(reply);
     state.shareCurrentText = reply;
 
-    if (correction) {
-      state.fixes += 1;
-      addCard('fix', '💡 이렇게 말하면 더 자연스러워요', correction, '따라 하지 않아도 괜찮아요. 다음에 내 말로 한 번 써 보세요.');
+    const isUtterance = !o.isNext && studentText && studentText !== '(next question)';
+    const naturalText = (paraphrase && paraphrase.natural) || correction;
+    const reason = (paraphrase && paraphrase.reason_ko) || data.korean_note || '';
+
+    if (isUtterance) {
+      if (correction) {
+        addCard('fix', '💡 이렇게 말하면 더 자연스러워요', correction, '따라 하지 않아도 괜찮아요. 다음에 내 말로 한 번 써 보세요.');
+      } else if (naturalText && naturalText.trim().toLowerCase() !== studentText.trim().toLowerCase()) {
+        addCard('fix', '✨ 원어민은 이렇게 말해요', naturalText, '따라 하지 않아도 괜찮아요. 다음에 내 말로 한 번 써 보세요.');
+      }
+
+      if (naturalText && naturalText.trim().toLowerCase() !== studentText.trim().toLowerCase()) {
+        state.fixes += 1;
+        state.liveNotes.push({
+          said: studentText,
+          natural: naturalText,
+          reason: reason || '더 자연스러운 원어민 표현이에요.',
+        });
+        renderLiveNotes();
+        if (state.currentStudentEntry) {
+          state.currentStudentEntry.better = naturalText;
+          state.currentStudentEntry.reason_ko = reason;
+        }
+      }
+
+      // 미션 달성: 서버가 알려 준 번호 우선, 없으면 로컬에서도 확인
+      let hit = parseInt(data.mission_hit, 10);
+      if (!Number.isFinite(hit) || hit < 1) hit = localMissionHit(studentText);
+      if (hit >= 1) markMissionDone(hit);
     }
 
-    state.lastReply = { reply, hint, correction };
+    state.lastReply = { reply, hint, correction, paraphrase };
     state.lastTeacherText = reply;
     state.history.push({ role: 'teacher', text: reply });
     state.hintUsedForTurn = false;
@@ -1142,18 +2341,13 @@
 
     state.busy = false;
     updateCaption();
+    updateTeacherState();
     scrollHistory();
 
     playTeacher(reply, {
       onEnd: () => {
         if (!state.inClass) return;
-        if (state.micAutoResume) {
-          state.micAutoResume = false;
-          if (!state.muted) {
-            startListening();
-            toast('이제 대답해 보세요. 다 말하면 ✓ 말했어요!', 2000);
-          }
-        }
+        onTeacherFinished();
       },
     });
   }
@@ -1178,7 +2372,12 @@
       toast('아직 다시 들을 말이 없어요.');
       return;
     }
-    playTeacher(state.lastTeacherText, { slow: Boolean(slow) });
+    playTeacher(state.lastTeacherText, {
+      slow: Boolean(slow),
+      onEnd: () => {
+        if (state.inClass) onTeacherFinished();
+      },
+    });
   }
 
   /* ---------------------------------------------------------- 카메라 */
@@ -1234,16 +2433,31 @@
     updateCamUi();
   }
 
-  /* ---------------------------------------------------------- 마이크 음소거 */
+  /* ---------------------------------------------------------- 마이크 음소거 · 자동 대화 토글 */
   function toggleMute() {
     state.muted = !state.muted;
     if (state.muted) stopListening(true);
     updateMuteUi();
+    updateTeacherState();
     toast(state.muted ? '마이크를 껐어요. 다시 누르면 켜져요.' : '마이크를 켰어요.', 1800);
   }
 
+  function toggleHandsFree() {
+    state.handsFree = !state.handsFree;
+    saveSettings();
+    updateHandsFreeUi();
+    if (!state.handsFree) {
+      if (state.recording || state.listening) stopListening(true);
+      toast('자동 대화를 껐어요. 🎙️ 대답을 누를 때만 들어요.', 2200);
+    } else {
+      toast('자동 대화를 켰어요. 선생님이 말을 마치면 자동으로 들을게요.', 2200);
+      if (state.inClass && !state.speaking && !state.busy && !state.muted) startHandsFreeListen();
+    }
+  }
+
   /* ---------------------------------------------------------- PIN */
-  function openPin() {
+  function openPin(after) {
+    state.afterPin = typeof after === 'function' ? after : null;
     $('pinModal').hidden = false;
     $('pinError').hidden = true;
     setTimeout(() => $('pinInput').focus(), 120);
@@ -1262,6 +2476,12 @@
       /* 무시 */
     }
     closePin();
+    if (state.afterPin) {
+      const fn = state.afterPin;
+      state.afterPin = null;
+      fn();
+      return;
+    }
     if (!state.inClass) {
       if (state.pendingStart) {
         state.profileId = state.pendingStart;
@@ -1286,9 +2506,30 @@
       if (e.key === 'Enter') submitAddProfile();
     });
 
+    $('pastReportsBtn').addEventListener('click', () => { primeAudio(); openReportsSheet(); });
+    $('reportsClose').addEventListener('click', closeReportsSheet);
+    $('reportsSheet').addEventListener('click', (e) => {
+      if (e.target === $('reportsSheet')) closeReportsSheet();
+    });
+
     $('sheetClose').addEventListener('click', closeLessonSheet);
     $('lessonSheet').addEventListener('click', (e) => {
       if (e.target === $('lessonSheet')) closeLessonSheet();
+    });
+
+    $('panelToggleBtn').addEventListener('click', () => {
+      primeAudio();
+      if (state.panelOpen) closePanel();
+      else openPanel(state.panelTab);
+    });
+    $('panelCloseBtn').addEventListener('click', closePanel);
+    $('panelBackdrop').addEventListener('click', closePanel);
+    $('tabLive').addEventListener('click', () => setPanelTab('live'));
+    $('tabLesson').addEventListener('click', () => setPanelTab('lesson'));
+
+    $('handsFreeBtn').addEventListener('click', () => {
+      primeAudio();
+      toggleHandsFree();
     });
 
     $('micBtn').addEventListener('click', () => {
@@ -1297,16 +2538,26 @@
         toast('마이크가 꺼져 있어요. 아래 🎙️ 마이크 버튼을 눌러 켜 주세요.');
         return;
       }
+      if (state.recording) {
+        stopRecordingAndSend();
+        return;
+      }
       if (state.listening) {
         stopListening(true);
         toast('말한 내용을 확인하고 ✓ 말했어요를 눌러 주세요.', 2200);
-      } else {
-        startListening();
+        return;
       }
+      if (state.speaking) stopSpeaking();
+      if (state.handsFree) startHandsFreeListen();
+      else startBrowserListening(false);
     });
 
     $('sendBtn').addEventListener('click', () => {
       primeAudio();
+      if (state.recording) {
+        stopRecordingAndSend();
+        return;
+      }
       const text = (state.finalText + ' ' + state.interimText).replace(/\s+/g, ' ').trim();
       if (!text) {
         toast('먼저 🎙️ 대답을 누르고 말해 주세요.');
@@ -1348,25 +2599,50 @@
     $('pipCamBtn').addEventListener('click', toggleCamera);
     $('timerChip').addEventListener('click', toggleTimerPause);
     $('endBtn').addEventListener('click', () => {
-      if (window.confirm('수업을 끝낼까요?')) endClass('manual');
+      primeAudio();
+      endClass('manual');
     });
     $('nextBtn').addEventListener('click', () => {
       primeAudio();
       if (state.busy) return;
+      if (state.recording) cancelRecording();
       const text = (state.finalText + ' ' + state.interimText).replace(/\s+/g, ' ').trim();
       if (text) sendMessage(text);
       else sendMessage('(next question)', { next: true });
     });
 
-    $('againBtn').addEventListener('click', () => startClass());
-    $('lobbyBtn').addEventListener('click', () => {
+    $('againBtn').addEventListener('click', () => {
+      primeAudio();
       $('summary').hidden = true;
+      startClass();
+    });
+    $('lobbyBtn').addEventListener('click', () => {
+      stopSpeaking();
+      if (state.sampleAudio) {
+        try { state.sampleAudio.pause(); } catch (e) { /* 무시 */ }
+      }
+      $('summary').hidden = true;
+      $('summary').querySelectorAll('.flashcard').forEach((el) => el.classList.remove('is-flipped'));
+      $('classroom').hidden = true;
       $('lobby').hidden = false;
+      state.report = null;
       renderLobby();
+      window.scrollTo(0, 0);
     });
 
+    $('flashcard').addEventListener('click', flipFlashcard);
+    $('flashcard').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        flipFlashcard();
+      }
+    });
+    $('flashPrev').addEventListener('click', () => moveFlashcard(-1));
+    $('flashNext').addEventListener('click', () => moveFlashcard(1));
+    $('flashListen').addEventListener('click', listenFlashcard);
+
     $('pinOk').addEventListener('click', submitPin);
-    $('pinCancel').addEventListener('click', () => { closePin(); state.pendingStart = null; });
+    $('pinCancel').addEventListener('click', () => { closePin(); state.pendingStart = null; state.afterPin = null; });
     $('pinInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') submitPin();
     });
@@ -1378,6 +2654,7 @@
       stopSpeaking();
       stopListening(false);
       stopCamera();
+      releaseMic();
     });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && state.speaking && state.inClass) {
@@ -1391,6 +2668,7 @@
     const s = store.settings || {};
     state.language = s.language === 'zh' ? 'zh' : 'en';
     state.profileId = s.profile && profiles().some((p) => p.id === s.profile) ? s.profile : '지윤';
+    state.handsFree = s.handsFree !== false;
     try {
       state.pin = sessionStorage.getItem('jiyoonTutor.pin') || '';
     } catch (e) {
@@ -1399,6 +2677,9 @@
 
     renderLobby();
     bind();
+    updateHandsFreeUi();
+    setPanelTab('live');
+    renderLiveNotes();
 
     try {
       const res = await fetch('/api/health', { headers: { Accept: 'application/json' } });
