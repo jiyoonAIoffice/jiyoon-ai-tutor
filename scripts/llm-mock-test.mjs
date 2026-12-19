@@ -35,7 +35,7 @@ function jsonRes(payload, status = 200) {
   });
 }
 
-let mode = 'gemini-ok';
+let mode = 'groq-ok';
 let sttMode = 'ok';
 let geminiAudioText = '我叫彩英，很高兴认识你。';
 let chatOverride = null;
@@ -95,6 +95,19 @@ const chatGroqContent = JSON.stringify({
   paraphrase: { original: '我昨天去上班。', natural: '我昨天去上班了。', reason_ko: '완료된 일은 了를 붙여요.' },
   mission_hit: 0,
   korean_note: '',
+  correctedStudentName: '',
+});
+
+const chatGroqEn = JSON.stringify({
+  reply: 'Nice try! Yesterday I went to work. Who did you go with?',
+  praise: 'Nice try!',
+  correction: 'Yesterday I went to work.',
+  followUpQuestion: 'Who did you go with?',
+  hint: 'I went with my coworker. (동료와 갔어요.)',
+  paraphrase: { original: 'Yesterday I go to work.', natural: 'I went to work yesterday.', reason_ko: '어제 일은 과거형 went로 말해요.' },
+  mission_hit: 2,
+  korean_note: '과거 시제를 기억해요!',
+  correctedStudentName: '',
 });
 
 const reportGeminiMessy = JSON.stringify({
@@ -159,6 +172,9 @@ globalThis.fetch = async (url, opts = {}) => {
     if (mode === 'gemini-bad-json') {
       return jsonRes({ candidates: [{ content: { parts: [{ text: 'Sure! Here is my reply: hello friend' }] } }] });
     }
+    if (mode === 'gemini-3.8-busy' && model === 'gemini-3.8-flash') {
+      return jsonRes({ error: { message: 'The model is currently experiencing high demand. Please try again later.' } }, 503);
+    }
     if (isReportSystem(sys)) {
       return jsonRes({ candidates: [{ content: { parts: [{ text: '```json\n' + reportGeminiMessy + '\n```' }] } }] });
     }
@@ -215,9 +231,17 @@ globalThis.fetch = async (url, opts = {}) => {
 
   if (u.includes('api.groq.com')) {
     const sys = systemOfGroq(opts);
-    groqBodies.push({ url: u, body: opts.body, isReport: isReportSystem(sys) });
+    const isRep = isReportSystem(sys);
+    groqBodies.push({ url: u, body: opts.body, isReport: isRep });
+    if (mode === 'groq-bad-json') {
+      return jsonRes({ choices: [{ message: { content: 'not a json response' } }] });
+    }
     if (mode === 'groq-ok' || mode === 'gemini-503') {
-      const content = isReportSystem(sys) ? reportGroqContent : chatGroqContent;
+      const content = (!isRep && chatOverride)
+        ? chatOverride
+        : isRep
+          ? reportGroqContent
+          : (/Mandarin Chinese/.test(sys) ? chatGroqContent : chatGroqEn);
       return jsonRes({ choices: [{ message: { content } }] });
     }
     return jsonRes({ error: { message: 'groq mocked failure' } }, 500);
@@ -324,21 +348,24 @@ async function stt(payload) {
 }
 
 async function main() {
-  console.log('\n[1] Gemini 정상 응답 (지저분한 JSON + paraphrase + mission_hit)');
+  console.log('\n[1] Groq 1순위 정상 응답 (지저분한 JSON + paraphrase + mission_hit)');
   const up = await waitHealthy();
   check('서버 기동', up);
   if (!up) process.exit(1);
 
   const health = await (await realFetch(`${base}/api/health`)).json();
   check('health.version === 2.1.0', health.version === '2.1.0', health.version);
-  check('health.gemini.model === gemini-3.8-flash (상위 Flash 우선)', health.gemini && health.gemini.model === 'gemini-3.8-flash', JSON.stringify(health.gemini));
+  check('health.gemini.model === gemini-3.8-flash (폴백 상위 Flash 우선)', health.gemini && health.gemini.model === 'gemini-3.8-flash', JSON.stringify(health.gemini));
   check('health.stt.configured === true (GROQ 키 있음)', health.stt && health.stt.configured === true);
   check('health 응답에 키 값이 없음', !JSON.stringify(health).includes('test-gemini-key') && !JSON.stringify(health).includes('test-groq-key'));
 
+  mode = 'groq-ok';
+  const geminiBefore = geminiBodies.length;
   const r1 = await chat(body());
   check('200 응답', r1.status === 200);
-  check('source = gemini:gemini-3.8-flash', r1.json.source === 'gemini:gemini-3.8-flash', r1.json.source);
-  check('reply 파싱', r1.json.reply.startsWith('Good try!'), r1.json.reply);
+  check('1순위 source = groq:openai/gpt-oss-120b', r1.json.source === 'groq:openai/gpt-oss-120b', r1.json.source);
+  check('Groq 성공 시 Gemini 는 호출하지 않음', geminiBodies.length === geminiBefore, `${geminiBefore} → ${geminiBodies.length}`);
+  check('reply 파싱', r1.json.reply.startsWith('Nice try!'), r1.json.reply);
   check('correction 파싱', r1.json.correction === 'Yesterday I went to work.', r1.json.correction);
   check('hint 파싱', r1.json.hint.includes('coworker'), r1.json.hint);
   check('followUpQuestion 파싱', r1.json.followUpQuestion === 'Who did you go with?');
@@ -348,8 +375,12 @@ async function main() {
   check('correctedStudentName 필드 빈 문자열로 존재', r1.json.correctedStudentName === '', JSON.stringify(r1.json.correctedStudentName));
   check('degraded=false', r1.json.degraded === false);
 
-  const firstGemini = geminiBodies.find((b) => !b.isReport);
-  const sentSystem = JSON.parse(firstGemini.body).systemInstruction.parts[0].text;
+  const firstGroq = groqBodies.find((b) => !b.isReport);
+  const groqReq = JSON.parse(firstGroq.body);
+  check('Groq 요청: system/user 메시지 2개 + json_object 모드', groqReq.messages.length === 2 && groqReq.response_format && groqReq.response_format.type === 'json_object');
+  check('Groq 요청: max_tokens 상향(>=800)', groqReq.max_tokens >= 800, String(groqReq.max_tokens));
+  const sentSystem = groqReq.messages[0].content;
+  const sentUser = groqReq.messages[1].content;
   check('프롬프트: 따라 하기 금지 규칙 포함', sentSystem.includes('NEVER tell the student to repeat'));
   check('프롬프트: 힌트 별도 제공 규칙 포함', sentSystem.includes('hint is shown only if the student presses a hint button'));
   check('프롬프트: 레벨 2 문장 길이 제한 반영', sentSystem.includes('2단계 기초') && sentSystem.includes('7 words'));
@@ -360,17 +391,25 @@ async function main() {
   check('프롬프트 v2.1: 한국어 질문은 먼저 해결하고 korean_note 로 설명', sentSystem.includes('KOREAN SPEECH AND QUESTIONS') && sentSystem.includes('FIRST') && sentSystem.includes('korean_note'));
   check('프롬프트: REAL-TIME PARAPHRASE 규칙 + 출력 필드 포함', sentSystem.includes('REAL-TIME PARAPHRASE') && sentSystem.includes('"paraphrase"'));
   check('프롬프트: SPEAKING MISSIONS + mission_hit 필드 포함', sentSystem.includes('SPEAKING MISSIONS') && sentSystem.includes('"mission_hit"') && sentSystem.includes('아침에 마시는 것을 말해 보세요'));
+  check('요청: 학생 발화 포함', sentUser.includes('Yesterday I go to work.'));
+  check('요청: 힌트 사용 표시', sentUser.includes('looked at the hint'));
+  check('요청: 대화 히스토리 포함', sentUser.includes('I wake up at six.'));
+  check('요청 v2.1: 학생 이름 재확인 + 맥락 이탈 방지 지시', sentUser.includes('Current student name: 지윤') && sentUser.includes('never drag them back to the lesson theme'));
+
+  console.log('\n[1a] Groq 실패 → Gemini 상위 Flash 폴백 + 요청 규칙');
+  mode = 'gemini-ok';
+  const r1b = await chat(body());
+  check('200 응답', r1b.status === 200, JSON.stringify(r1b.json).slice(0, 200));
+  check('폴백 source = gemini:gemini-3.8-flash', r1b.json.source === 'gemini:gemini-3.8-flash', r1b.json.source);
+  check('reply 파싱 (Gemini)', r1b.json.reply.startsWith('Good try!'), r1b.json.reply);
+  const firstGemini = geminiBodies.find((b) => !b.isReport);
   check('요청: responseMimeType = application/json', JSON.parse(firstGemini.body).generationConfig.responseMimeType === 'application/json');
   check('요청: maxOutputTokens 상향(>=800)', JSON.parse(firstGemini.body).generationConfig.maxOutputTokens >= 800, String(JSON.parse(firstGemini.body).generationConfig.maxOutputTokens));
   check('요청 v2.1: 상위 Flash 모델에는 thinkingLevel low 적용', JSON.parse(firstGemini.body).generationConfig.thinkingConfig && JSON.parse(firstGemini.body).generationConfig.thinkingConfig.thinkingLevel === 'low', firstGemini.model);
   check('요청: 상위 Flash 모델을 먼저 호출', firstGemini.model === 'gemini-3.8-flash', firstGemini.model);
   check('키는 헤더로만 전달(본문에 없음)', !firstGemini.body.includes('test-gemini-key'));
-
-  const sentUser = JSON.parse(firstGemini.body).contents[0].parts[0].text;
-  check('요청: 학생 발화 포함', sentUser.includes('Yesterday I go to work.'));
-  check('요청: 힌트 사용 표시', sentUser.includes('looked at the hint'));
-  check('요청: 대화 히스토리 포함', sentUser.includes('I wake up at six.'));
-  check('요청 v2.1: 학생 이름 재확인 + 맥락 이탈 방지 지시', sentUser.includes('Current student name: 지윤') && sentUser.includes('never drag them back to the lesson theme'));
+  const geminiUser = JSON.parse(firstGemini.body).contents[0].parts[0].text;
+  check('Gemini 폴백 요청에도 학생 발화·히스토리 포함', geminiUser.includes('Yesterday I go to work.') && geminiUser.includes('I wake up at six.'));
 
   console.log('\n[1b] v2.1 이름 정정 → correctedStudentName 정규화');
   chatOverride = chatGeminiNameFix;
@@ -384,14 +423,13 @@ async function main() {
   const rn2 = await chat(body({ message: '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.' }));
   check('모델이 correctedStudentName 을 비워도 로컬 추출로 보완(Chaeyoung)', rn2.json.correctedStudentName === 'Chaeyoung', JSON.stringify(rn2.json.correctedStudentName));
 
-  console.log('\n[2] Gemini 실패 → Groq 폴백 (중국어)');
-  mode = 'gemini-503';
+  console.log('\n[2] 중국어 응답 (Groq 1순위 경유)');
+  mode = 'groq-ok';
   const r2 = await chat(body({ language: 'zh' }));
   check('200 응답', r2.status === 200, JSON.stringify(r2.json).slice(0, 200));
   check('source = groq:openai/gpt-oss-120b', r2.json.source === 'groq:openai/gpt-oss-120b', r2.json.source);
   check('중국어 응답 파싱', /[\u4e00-\u9fff]/.test(r2.json.reply), r2.json.reply);
-  check('Groq 폴백에도 paraphrase 정규화', r2.json.paraphrase && r2.json.paraphrase.natural === '我昨天去上班了。', JSON.stringify(r2.json.paraphrase));
-  check('Gemini 상위 모델 실패 시 다음 모델로 폴백 시도', geminiBodies.filter((b) => !b.isReport).length >= 2, String(geminiBodies.length));
+  check('중국어 paraphrase 정규화', r2.json.paraphrase && r2.json.paraphrase.natural === '我昨天去上班了。', JSON.stringify(r2.json.paraphrase));
   check('Groq 요청에 system/user 메시지', JSON.parse(groqBodies[0].body).messages.length === 2);
 
   console.log('\n[3] Gemini 형식 오류 → 기본 응답으로 안전 처리');
@@ -469,7 +507,7 @@ async function main() {
   const s6 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
   check('v2.1: Groq 실패 → Gemini 오디오 전사 보조로 폴백', s6.status === 200 && s6.json.ok === true && /^gemini-audio:/.test(s6.json.provider || '') && s6.json.text.includes('彩英'), JSON.stringify(s6.json));
   const gReq = geminiAudioBodies[gemStart];
-  check('v2.1: Gemini 오디오 요청에 inlineData(audio) + gemini-3.8-flash', Boolean(gReq && gReq.model === 'gemini-3.8-flash' && JSON.stringify(gReq.body).includes('inlineData')), JSON.stringify({ m: gReq && gReq.model }));
+  check('v2.1: Gemini 오디오 요청은 빠른 lite 모델부터 + inlineData(audio)', Boolean(gReq && gReq.model === 'gemini-3.5-flash-lite' && JSON.stringify(gReq.body).includes('inlineData')), JSON.stringify({ m: gReq && gReq.model }));
   sttMode = 'ok';
 
   // 두 모두 실패 → fallback
@@ -480,27 +518,30 @@ async function main() {
   sttMode = 'ok';
   mode = 'gemini-ok';
 
-  console.log('\n[7] POST /api/report (Gemini 정상 → 점수/배열 정규화)');
-  mode = 'gemini-ok';
+  console.log('\n[7] POST /api/report (Groq 1순위 정상 → 점수/배열 정규화)');
+  mode = 'groq-ok';
   const rep1 = await report(reportPayload());
-  check('200 + ok:true + source gemini', rep1.status === 200 && rep1.json.ok === true && rep1.json.source === 'gemini:gemini-3.8-flash', JSON.stringify(rep1.json).slice(0, 160));
-  check('점수 정수 0-100 클램프 (accuracy 89, fluency 100, vocabulary 0, naturalness 84, overall 100)',
-    rep1.json.scores.accuracy === 89 && rep1.json.scores.fluency === 100 && rep1.json.scores.vocabulary === 0 && rep1.json.scores.naturalness === 84 && rep1.json.scores.overall === 100,
-    JSON.stringify(rep1.json.scores));
-  check('corrections 최대 5개로 정리(빈 better 제외)', Array.isArray(rep1.json.corrections) && rep1.json.corrections.length === 5 && rep1.json.corrections.every((c) => c.better), JSON.stringify(rep1.json.corrections && rep1.json.corrections.length));
-  check('key_expressions 3~4개로 보완 (1개 → 교재 표현으로 채움)', rep1.json.key_expressions.length >= 3 && rep1.json.key_expressions.length <= 4, String(rep1.json.key_expressions.length));
-  check('summary_ko · next_mission_ko 유지', rep1.json.summary_ko.includes('아침 일과') && rep1.json.next_mission_ko.includes('두 문장'), rep1.json.summary_ko);
-  const repGeminiReq = geminiBodies.filter((b) => b.isReport).pop();
-  const repSys = JSON.parse(repGeminiReq.body).systemInstruction.parts[0].text;
-  check('성적표 프롬프트: 4영역 점수·교정·핵심표현·다음 미션 요구', ['accuracy', 'fluency', 'vocabulary', 'naturalness', 'overall', 'next_mission_ko'].every((k) => repSys.includes(k)));
-  const repUser = JSON.parse(repGeminiReq.body).contents[0].parts[0].text;
-  check('성적표 요청에 대화 기록·교정 제안·수업 길이 포함', repUser.includes('Yesterday I go to work.') && repUser.includes('coach suggested') && repUser.includes('about 12 minute'));
+  check('200 + ok:true + source groq', rep1.status === 200 && rep1.json.ok === true && rep1.json.source === 'groq:openai/gpt-oss-120b', JSON.stringify(rep1.json).slice(0, 160));
+  check('Groq 성적표 점수·배열 정규화', rep1.json.scores.overall === 76 && rep1.json.corrections.length === 1 && rep1.json.key_expressions.length === 4, JSON.stringify(rep1.json.scores));
+  const repGroqReq = groqBodies.filter((b) => b.isReport).pop();
+  const repSysG = JSON.parse(repGroqReq.body).messages[0].content;
+  check('성적표 프롬프트: 4영역 점수·교정·핵심표현·다음 미션 요구', ['accuracy', 'fluency', 'vocabulary', 'naturalness', 'overall', 'next_mission_ko'].every((k) => repSysG.includes(k)));
+  const repUserG = JSON.parse(repGroqReq.body).messages[1].content;
+  check('성적표 요청에 대화 기록·교정 제안·수업 길이 포함', repUserG.includes('Yesterday I go to work.') && repUserG.includes('coach suggested') && repUserG.includes('about 12 minute'));
 
-  console.log('\n[8] POST /api/report (Gemini 실패 → Groq 폴백)');
-  mode = 'gemini-503';
+  console.log('\n[8] POST /api/report (Groq 실패 → Gemini 폴백 → 점수/배열 정규화)');
+  mode = 'gemini-ok';
+  // 먼저 probe=gemini 로 모델별 상태/지연 진단(성공한 모델은 쿨다운 해제)
+  const probeRes = await (await realFetch(`${base}/api/health?probe=gemini&timeout=2000`)).json();
+  check('probe=gemini 모델별 진단(6개 모델 시도 · ok)', probeRes.probe && probeRes.probe.ok === true && Array.isArray(probeRes.probe.models) && probeRes.probe.models.length === 6 && probeRes.probe.models.every((m) => typeof m.ms === 'number'), JSON.stringify(probeRes.probe).slice(0, 200));
   const rep2 = await report(reportPayload());
-  check('200 + source groq fallback', rep2.status === 200 && rep2.json.source === 'groq:openai/gpt-oss-120b', rep2.json.source);
-  check('Groq 성적표 점수·배열 정규화', rep2.json.scores.overall === 76 && rep2.json.corrections.length === 1 && rep2.json.key_expressions.length === 4, JSON.stringify(rep2.json.scores));
+  check('200 + source gemini 폴백', rep2.status === 200 && rep2.json.source === 'gemini:gemini-3.8-flash', JSON.stringify(rep2.json).slice(0, 160));
+  check('점수 정수 0-100 클램프 (accuracy 89, fluency 100, vocabulary 0, naturalness 84, overall 100)',
+    rep2.json.scores.accuracy === 89 && rep2.json.scores.fluency === 100 && rep2.json.scores.vocabulary === 0 && rep2.json.scores.naturalness === 84 && rep2.json.scores.overall === 100,
+    JSON.stringify(rep2.json.scores));
+  check('corrections 최대 5개로 정리(빈 better 제외)', Array.isArray(rep2.json.corrections) && rep2.json.corrections.length === 5 && rep2.json.corrections.every((c) => c.better), JSON.stringify(rep2.json.corrections && rep2.json.corrections.length));
+  check('key_expressions 3~4개로 보완 (1개 → 교재 표현으로 채움)', rep2.json.key_expressions.length >= 3 && rep2.json.key_expressions.length <= 4, String(rep2.json.key_expressions.length));
+  check('summary_ko · next_mission_ko 유지', rep2.json.summary_ko.includes('아침 일과') && rep2.json.next_mission_ko.includes('두 문장'), rep2.json.summary_ko);
 
   console.log('\n[9] POST /api/report (모두 실패 → 결정적 휴리스틱 폴백)');
   mode = 'all-fail';
@@ -516,6 +557,17 @@ async function main() {
   console.log('\n[10] /api/report 입력 검증');
   const repBad = await report(reportPayload({ language: 'jp' }));
   check('잘못된 language → 400', repBad.status === 400);
+
+  console.log('\n[11] v2.1 진단 엔드포인트 · Gemini 상위 모델 장애 시 다음 모델 폴백');
+  mode = 'groq-ok';
+  const probeGroq = await (await realFetch(`${base}/api/health?probe=groq`)).json();
+  check('probe=groq Groq 지연 진단', probeGroq.probe && probeGroq.probe.ok === true && probeGroq.probe.provider === 'groq:openai/gpt-oss-120b' && typeof probeGroq.probe.ms === 'number', JSON.stringify(probeGroq.probe));
+
+  mode = 'gemini-3.8-busy';
+  const beforeF = geminiBodies.filter((b) => !b.isReport).length;
+  const rf = await chat(body());
+  check('3.8-flash 과부하(503) → 3.6-flash로 폴백', rf.json.source === 'gemini:gemini-3.6-flash' && geminiBodies.filter((b) => !b.isReport).length === beforeF + 2, `${rf.json.source} / ${beforeF} → ${geminiBodies.filter((b) => !b.isReport).length}`);
+  mode = 'groq-ok';
 
   console.log(`\n결과: ${passed} 통과 · ${failed} 실패`);
   process.exit(failed === 0 ? 0 : 1);

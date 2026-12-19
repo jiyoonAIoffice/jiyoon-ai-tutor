@@ -4,7 +4,7 @@
 20분 화상영어 수업을 대신할 수 있도록 실제 웹캠 화상통화 화면처럼 만들었습니다. (현재 **v2.1.0**)
 
 - 🔁 **손 안 대는 자동 대화(Hands-free, 기본 ON)**: 선생님이 말을 마치면 마이크가 자동으로 켜지고, 말을 멈추면(무음 1.8초 감지) 녹음을 끝내 **Groq Whisper(`/api/stt`, 자동 언어 감지 + 이름 힌트 + 환각 필터)**로 정확히 받아 적어 이어서 대답합니다. 실패하거나 결과가 이상하면 Gemini 오디오 전사로 보조하고, 그래도 안 되면 브라우저 음성인식으로 자동 폴백
-- 🧠 **v2.1 진짜 대화 이해력**: 오늘 레슨 주제는 배경일 뿐, 학생이 **방금 한 말의 구체적 내용·의도·감정에 먼저 직접 반응**합니다. 이름을 정정하면 바로 사과하고 새 이름으로 부르며(`correctedStudentName`) 그 세션과 성적표에까지 새 이름을 씁니다. 한국어로 물어보면 먼저 끝까지 해결해 주고, 억지 칭찬(Good job!)은 쓰지 않습니다. 대화 모델도 lite 대신 상위 Flash(`gemini-3.8-flash`) 우선
+- 🧠 **v2.1 진짜 대화 이해력**: 오늘 레슨 주제는 배경일 뿐, 학생이 **방금 한 말의 구체적 내용·의도·감정에 먼저 직접 반응**합니다. 이름을 정정하면 바로 사과하고 새 이름으로 부르며(`correctedStudentName`) 그 세션과 성적표에까지 새 이름을 씁니다. 한국어로 물어보면 먼저 끝까지 해결해 주고, 억지 칭찬(Good job!)은 쓰지 않습니다. 실시간 대화는 1순위 **Groq `openai/gpt-oss-120b`**(실측 0.5~2초대), 2순위 Gemini(상위 Flash 우선·과부하 모델은 5분 쿨다운)
 - 🇰🇷 **한국어 혼용 발화 OK**: "내 이름이 틀렸어요", "천천히 말해줘"처럼 한국어를 섞어 말해도 그대로 받아 적고, 한국어 메모로 뜻/설명을 화면에 보여 줍니다
 - 🎥 **실제 화상통화 느낌**: 말하는 중/듣고 있어요/생각 중... 상태 배지, 말/듣기 글로우 링, 목소리·마이크 음량에 맞춰 움직이는 파형
 - 📝 **실시간 교정 노트(Ringle식)**: 내가 한 말 → 더 자연스러운 원어민 표현 + 한국어 이유 + 🔊 듣기 (데스크톱 오른쪽 패널 / 모바일 탭 드로어)
@@ -43,7 +43,7 @@
 | 이름 | 필수 | 설명 |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | △ | Google AI Studio 무료 키. 가장 먼저 사용 |
-| `GEMINI_MODEL` | ✕ | 기본 **`gemini-3.8-flash`**(상위 Flash 우선). 실패하면 `gemini-3.6-flash` → `gemini-3.5-flash` → lite(`gemini-3.5-flash-lite`) → `gemini-flash-latest` → `gemini-2.5-flash` 순으로 자동 재시도. (환경변수에 lite 모델을 넣어도 대화 품질을 위해 상위 모델 뒤로 미룹니다) |
+| `GEMINI_MODEL` | ✕ | Gemini 폴백 모델 지정(기본 **`gemini-3.8-flash`**). 실패하면 `gemini-3.6-flash` → `gemini-3.5-flash` → lite(`gemini-3.5-flash-lite`) → `gemini-flash-latest` → `gemini-2.5-flash` 순으로 자동 재시도. (환경변수에 lite 모델을 넣어도 상위 모델 뒤로 미룹니다. 실시간 대화·성적표는 Groq `openai/gpt-oss-120b`를 먼저 쓰고 Gemini는 폴백입니다) |
 | `GROQ_API_KEY` | △ | Gemini가 없거나 실패할 때 쓰는 무료 폴백 (`openai/gpt-oss-120b`) |
 | `ACCESS_PIN` | ✕ | 가족 전용 PIN. 비우면 PIN 없이 열림, `off`도 비활성과 같음 |
 | `RATE_LIMIT_MAX` | ✕ | IP당 10분에 허용할 대화 수 (기본 60) |
@@ -103,7 +103,7 @@ GEMINI_API_KEY=발급받은키 npm start
 
 ```bash
 npm run smoke              # 서버·정적 파일·응답 형식·TTS MP3·STT/성적표 폴백·PIN 동작 (89개 확인)
-node scripts/llm-mock-test.mjs   # Gemini/Groq 연동·프롬프트·이름 정정·paraphrase·mission_hit·/api/report·/api/stt(자동언어·환각필터·Gemini 보조) 목업 (90개 확인)
+node scripts/llm-mock-test.mjs   # Groq 1순위·Gemini 폴백·프롬프트·이름 정정·paraphrase·mission_hit·/api/report·/api/stt(자동언어·환각필터·Gemini 보조)·진단 프로브 목업 (99개 확인)
 ```
 
 `/api/health?probe=1` 을 열면 **실제 키가 살아 있는지**까지 확인합니다(키 값은 노출되지 않음).
@@ -158,7 +158,7 @@ GET /api/tts?lang=zh&text=你好&slow=1
   "mission_hit": 0,
   "korean_note": "",
   "correctedStudentName": "",
-  "source": "gemini:gemini-3.8-flash",
+  "source": "groq:openai/gpt-oss-120b",
   "degraded": false
 }
 ```
@@ -226,6 +226,6 @@ scripts/llm-mock-test.mjs LLM 연동 계약 테스트 (키 불필요)
 - **음성인식**은 Chrome·Edge·Safari(최신)에서 가장 잘 됩니다. 지원하지 않는 브라우저에서는 ⌨️ 직접 입력으로 대체됩니다.
 - 선생님 목소리는 서버가 만든 **MP3**(`/api/tts`)로 재생하므로 기기에 중국어 음성을 설치하지 않아도 들립니다. 서버 TTS가 모두 실패할 때만 기기 `speechSynthesis`로 폴백합니다.
 - 아이폰 **무음 모드**에서는 웹 오디오가 들리지 않을 수 있으니 벨소리 스위치를 켜고 음량을 확인해 주세요.
-- **Gemini 모델이 막힐 때**: 배포 후 `https://<주소>/api/health?probe=1` 을 열어 확인하세요. `probe.provider` 로 실제 응답한 모델이 보이고, `probe.tried` 에 앞선 모델의 실패 이유가 나옵니다. Render 환경변수 `GEMINI_MODEL` 로 계정에서 열리는 다른 모델을 지정할 수 있습니다. (서버가 `gemini-3.8-flash → gemini-3.6-flash → gemini-3.5-flash → gemini-3.5-flash-lite → gemini-flash-latest → gemini-2.5-flash` 순서로 자동 재시도하고, 모두 실패하면 Groq로 넘어갑니다)
+- **Gemini 모델이 막힐 때**: 배포 후 `https://<주소>/api/health?probe=1` 로 현재 응답 경로를, `?probe=gemini&timeout=8000` 으로 모델별 성공/지연(`probe.models`), `?probe=groq` 로 Groq 지연을 확인할 수 있습니다. 과부하/타임아웃 모델은 5분간 뒤로 미뤄지고, 실시간 대화는 Groq `openai/gpt-oss-120b`가 1순위라 Gemini가 느려도 수업은 끊기지 않습니다. Render 환경변수 `GEMINI_MODEL` 로 계정에서 열리는 다른 모델을 지정할 수 있습니다.
 - 무료 플랜 서버는 잠들 수 있어 첫 접속이 느립니다.
 - 마이크·카메라는 **HTTPS**(Render 주소)에서만 허용됩니다. `localhost`도 허용됩니다.

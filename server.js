@@ -300,6 +300,34 @@ function supportsThinkingLevel(model) {
   return /^gemini-(3\.(6|7|8|9)|4)/i.test(String(model || ''));
 }
 
+// 실시간 수업에서 장애/과부하 모델을 매번 다시 기다리지 않도록 잠시 쉬어가게 합니다.
+const geminiCooldownUntil = new Map();
+const GEMINI_COOLDOWN_MS = 5 * 60 * 1000;
+function markGeminiFailure(model, msg) {
+  if (/timeout|high demand|overloaded|unavailable|429|500|502|503|504/i.test(String(msg || ''))) {
+    geminiCooldownUntil.set(model, Date.now() + GEMINI_COOLDOWN_MS);
+  }
+}
+function markGeminiSuccess(model) {
+  geminiCooldownUntil.delete(model);
+}
+/** 쿨다운 중이 아닌 모델을 먼저, 쿨다운 모델은 맨 뒤로 */
+function geminiAttemptOrder(list) {
+  const src = Array.isArray(list) ? list : geminiModelList();
+  const now = Date.now();
+  const healthy = src.filter((m) => !(geminiCooldownUntil.get(m) > now));
+  const cooling = src.filter((m) => geminiCooldownUntil.get(m) > now);
+  return healthy.concat(cooling);
+}
+/** 오디오 전사는 빠른 lite 모델을 먼저 시도합니다. */
+function geminiAudioModelList() {
+  const order = [];
+  for (const m of ['gemini-3.5-flash-lite', ...geminiModelList()]) {
+    if (m && !order.includes(m)) order.push(m);
+  }
+  return geminiAttemptOrder(order);
+}
+
 async function callGemini(system, user, opts) {
   const o = opts || {};
   const thinkingLevel = o.thinkingLevel || 'low';
@@ -322,7 +350,7 @@ async function callGemini(system, user, opts) {
   };
 
   const errors = [];
-  const models = o.model ? [o.model] : geminiModelList();
+  const models = o.model ? [o.model] : geminiAttemptOrder();
   for (const model of models) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     let lastStart = 0;
@@ -361,17 +389,22 @@ async function callGemini(system, user, opts) {
       if (res.ok) {
         const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
         const text = parts.map((p) => p.text || '').join('').trim();
-        if (text) return { text, source: `gemini:${model}`, model, ms: Date.now() - lastStart, tried: errors.slice() };
+        if (text) {
+          markGeminiSuccess(model);
+          return { text, source: `gemini:${model}`, model, ms: Date.now() - lastStart, tried: errors.slice() };
+        }
         errors.push(`${model}: empty response (${Date.now() - lastStart}ms)`);
         continue;
       }
       errors.push(`${model}: ${scrub(msg)} (${Date.now() - lastStart}ms)`);
+      markGeminiFailure(model, `${res.status} ${msg}`);
       // 400이 모델명 문제가 아니면(예: 요청 형식) 다음 모델도 같은 결과이므로 중단
       if (res.status === 400 && !/model|not found|unsupported|invalid argument/i.test(msg)) break;
       if (res.status === 401 || res.status === 403) break;
     } catch (err) {
       const msg = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network error';
       errors.push(`${model}: ${scrub(msg)} (${Date.now() - lastStart}ms)`);
+      markGeminiFailure(model, msg);
     }
   }
   const err = new Error(`Gemini failed — ${errors.join(' | ')}`);
@@ -1388,7 +1421,7 @@ async function transcribeGeminiAudio(buf, mimeType, opts) {
   ].join(' ');
 
   const errors = [];
-  for (const model of geminiModelList()) {
+  for (const model of geminiAudioModelList()) {
     const generationConfig = { temperature: 0, maxOutputTokens: 256 };
     if (supportsThinkingLevel(model)) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
     const body = {
@@ -1404,7 +1437,8 @@ async function transcribeGeminiAudio(buf, mimeType, opts) {
       generationConfig,
     };
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const t = withTimeout(UPSTREAM_TIMEOUT_MS);
+    const audioTimeoutMs = Math.min(UPSTREAM_TIMEOUT_MS, 12000);
+    const t = withTimeout(audioTimeoutMs);
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -1417,17 +1451,22 @@ async function transcribeGeminiAudio(buf, mimeType, opts) {
         const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
         const raw = parts.map((p) => p.text || '').join('').replace(/^```[a-z]*\s*/i, '').replace(/```$/, '').trim();
         const text = cleanText(raw, 1200);
-        if (text) return { text, model };
+        if (text) {
+          markGeminiSuccess(model);
+          return { text, model };
+        }
         errors.push(`${model}: empty`);
         continue;
       }
       const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
       errors.push(`${model}: ${scrub(msg)}`);
+      markGeminiFailure(model, `${res.status} ${msg}`);
       if (res.status === 400 && !/model|not found|unsupported|invalid argument|thinking/i.test(msg)) break;
       if (res.status === 401 || res.status === 403) break;
     } catch (err) {
       const msg = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network error';
       errors.push(`${model}: ${scrub(msg)}`);
+      markGeminiFailure(model, msg);
     } finally {
       t.done();
     }
@@ -1716,28 +1755,15 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
 
   const attempts = [];
   // reply·hint·paraphrase·korean_note 를 모두 한글로 담아야 해서 여유 있게 잡습니다(부족하면 JSON이 잘려 파싱 실패).
-  // thinkingLevel 'low': 실시간 대화에서 답이 늦지 않도록 생각 토큰을 줄입니다.
+  // 실시간 대화: 1순위 Groq openai/gpt-oss-120b (실측 0.5~2초대 응답 · 맥락 이해 우수),
+  //             2순위 Gemini(상위 Flash 우선, 과부하 모델은 쿨다운).
   const chatOpts = { maxOutputTokens: 2048, maxTokens: 1600, thinkingLevel: 'low' };
+  const geminiChatOpts = { ...chatOpts, timeoutMs: Math.min(UPSTREAM_TIMEOUT_MS, 12000) };
   let parsed = null;
   let source = '';
   let lastRaw = '';
 
-  if (GEMINI_API_KEY) {
-    try {
-      const out = await callGemini(system, user, chatOpts);
-      const p = extractJson(out.text);
-      if (p) {
-        parsed = p;
-        source = out.source;
-      } else {
-        attempts.push('gemini: 응답 JSON을 읽지 못했습니다');
-        lastRaw = out.text;
-      }
-    } catch (err) {
-      attempts.push(scrub(err.message));
-    }
-  }
-  if (!parsed && GROQ_API_KEY) {
+  if (GROQ_API_KEY) {
     // Groq 은 JSON 이 깨졌을 때 한 번 더 시도합니다.
     for (let tryIdx = 0; tryIdx < 2 && !parsed; tryIdx += 1) {
       try {
@@ -1754,6 +1780,21 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
         attempts.push(scrub(err.message));
         break;
       }
+    }
+  }
+  if (!parsed && GEMINI_API_KEY) {
+    try {
+      const out = await callGemini(system, user, geminiChatOpts);
+      const p = extractJson(out.text);
+      if (p) {
+        parsed = p;
+        source = out.source;
+      } else {
+        attempts.push('gemini: 응답 JSON을 읽지 못했습니다');
+        lastRaw = out.text;
+      }
+    } catch (err) {
+      attempts.push(scrub(err.message));
     }
   }
 
@@ -1818,20 +1859,10 @@ app.post('/api/report', requirePin, rateLimit, async (req, res) => {
   const system = buildReportSystem(language, level);
   const user = buildReportUser(ctx);
   const attempts = [];
-  const llmOpts = { maxOutputTokens: 1600, maxTokens: 1600, temperature: 0.4 };
+  // 성적표도 1순위 Groq, 2순위 Gemini 순으로 시도합니다.
+  const llmOpts = { maxOutputTokens: 1600, maxTokens: 1600, temperature: 0.4, thinkingLevel: 'low' };
+  const geminiReportOpts = { ...llmOpts, timeoutMs: Math.min(UPSTREAM_TIMEOUT_MS, 15000) };
 
-  if (GEMINI_API_KEY) {
-    try {
-      const out = await callGemini(system, user, llmOpts);
-      const parsed = extractJson(out.text);
-      if (parsed) {
-        return res.json({ ok: true, ...normalizeReport(parsed, ctx), source: out.source, degraded: false });
-      }
-      attempts.push('gemini: 응답 JSON을 읽지 못했습니다');
-    } catch (err) {
-      attempts.push(scrub(err.message));
-    }
-  }
   if (GROQ_API_KEY) {
     try {
       const out = await callGroq(system, user, llmOpts);
@@ -1840,6 +1871,18 @@ app.post('/api/report', requirePin, rateLimit, async (req, res) => {
         return res.json({ ok: true, ...normalizeReport(parsed, ctx), source: out.source, degraded: false });
       }
       attempts.push('groq: 응답 JSON을 읽지 못했습니다');
+    } catch (err) {
+      attempts.push(scrub(err.message));
+    }
+  }
+  if (GEMINI_API_KEY) {
+    try {
+      const out = await callGemini(system, user, geminiReportOpts);
+      const parsed = extractJson(out.text);
+      if (parsed) {
+        return res.json({ ok: true, ...normalizeReport(parsed, ctx), source: out.source, degraded: false });
+      }
+      attempts.push('gemini: 응답 JSON을 읽지 못했습니다');
     } catch (err) {
       attempts.push(scrub(err.message));
     }
