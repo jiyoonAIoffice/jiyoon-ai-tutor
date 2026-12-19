@@ -303,6 +303,7 @@ function supportsThinkingLevel(model) {
 async function callGemini(system, user, opts) {
   const o = opts || {};
   const thinkingLevel = o.thinkingLevel || 'low';
+  const timeoutMs = Math.max(1500, Number(o.timeoutMs) || UPSTREAM_TIMEOUT_MS);
   const body = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
@@ -321,8 +322,10 @@ async function callGemini(system, user, opts) {
   };
 
   const errors = [];
-  for (const model of geminiModelList()) {
+  const models = o.model ? [o.model] : geminiModelList();
+  for (const model of models) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    let lastStart = 0;
     const send = async (withThinking) => {
       const payload = {
         ...body,
@@ -331,7 +334,8 @@ async function callGemini(system, user, opts) {
       if (withThinking && supportsThinkingLevel(model)) {
         payload.generationConfig.thinkingConfig = { thinkingLevel };
       }
-      const t = withTimeout(UPSTREAM_TIMEOUT_MS);
+      lastStart = Date.now();
+      const t = withTimeout(timeoutMs);
       try {
         const res = await fetch(url, {
           method: 'POST',
@@ -357,17 +361,17 @@ async function callGemini(system, user, opts) {
       if (res.ok) {
         const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
         const text = parts.map((p) => p.text || '').join('').trim();
-        if (text) return { text, source: `gemini:${model}`, tried: errors.slice() };
-        errors.push(`${model}: empty response`);
+        if (text) return { text, source: `gemini:${model}`, model, ms: Date.now() - lastStart, tried: errors.slice() };
+        errors.push(`${model}: empty response (${Date.now() - lastStart}ms)`);
         continue;
       }
-      errors.push(`${model}: ${scrub(msg)}`);
+      errors.push(`${model}: ${scrub(msg)} (${Date.now() - lastStart}ms)`);
       // 400이 모델명 문제가 아니면(예: 요청 형식) 다음 모델도 같은 결과이므로 중단
       if (res.status === 400 && !/model|not found|unsupported|invalid argument/i.test(msg)) break;
       if (res.status === 401 || res.status === 403) break;
     } catch (err) {
       const msg = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network error';
-      errors.push(`${model}: ${scrub(msg)}`);
+      errors.push(`${model}: ${scrub(msg)} (${Date.now() - lastStart}ms)`);
     }
   }
   const err = new Error(`Gemini failed — ${errors.join(' | ')}`);
@@ -1571,14 +1575,58 @@ app.get('/api/health', async (req, res) => {
     report: { available: true, fallback: 'heuristic' },
   };
 
-  if (String(req.query.probe || '') === '1') {
+  const probeMode = String(req.query.probe || '');
+  if (probeMode) {
     const probe = { attempted: false, ok: false, provider: null, tried: [], message: '' };
-    if (GEMINI_API_KEY) {
+    if (probeMode === 'groq') {
+      if (GROQ_API_KEY) {
+        probe.attempted = true;
+        const t0 = Date.now();
+        try {
+          const out = await callGroq('Reply with JSON {"ok":true}.', 'ping', { maxTokens: 64 });
+          probe.ok = true;
+          probe.provider = out.source;
+          probe.ms = Date.now() - t0;
+          probe.message = 'Groq 응답 정상';
+        } catch (err) {
+          probe.ms = Date.now() - t0;
+          probe.message = scrub(err.message);
+        }
+      } else {
+        probe.message = 'GROQ_API_KEY가 없습니다.';
+      }
+    } else if (probeMode === 'gemini') {
+      // 모델별 지연/성공 여부 진단: /api/health?probe=gemini&timeout=8000
+      if (GEMINI_API_KEY) {
+        probe.attempted = true;
+        const timeoutMs = Math.min(30000, Math.max(2000, Number(req.query.timeout) || 8000));
+        probe.timeoutMs = timeoutMs;
+        probe.models = [];
+        for (const model of geminiModelList()) {
+          const t0 = Date.now();
+          try {
+            const out = await callGemini('Reply with JSON {"ok":true}.', 'ping', { maxOutputTokens: 64, timeoutMs, model });
+            probe.models.push({ model, ok: true, ms: Date.now() - t0 });
+            if (!probe.ok) {
+              probe.ok = true;
+              probe.provider = out.source;
+              probe.message = 'Gemini 응답 정상';
+            }
+          } catch (err) {
+            probe.models.push({ model, ok: false, ms: Date.now() - t0, error: scrub(err.message).slice(0, 180) });
+          }
+        }
+        if (!probe.ok && probe.models.length) probe.message = '모든 Gemini 모델이 응답하지 않았습니다.';
+      } else {
+        probe.message = 'GEMINI_API_KEY가 없습니다.';
+      }
+    } else if (GEMINI_API_KEY) {
       probe.attempted = true;
       try {
         const out = await callGemini('Reply with JSON {"ok":true}.', 'ping', { maxOutputTokens: 64 });
         probe.ok = true;
         probe.provider = out.source;
+        probe.ms = out.ms;
         probe.tried = Array.isArray(out.tried) ? out.tried : [];
         probe.message = 'Gemini 응답 정상';
       } catch (err) {
