@@ -23,7 +23,24 @@ const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY
 const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
 
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || '').trim();
-const DEFAULT_GEMINI_MODEL = GEMINI_MODEL || 'gemini-3.5-flash-lite';
+// v2.1: 대화 이해력이 약한 lite 모델 대신 상위 Flash 모델을 먼저 시도합니다.
+// (환경변수 GEMINI_MODEL 이 lite 모델이어도 대화 품질을 위해 상위 모델 뒤로 미룹니다)
+const SMART_GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash'];
+const FALLBACK_GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-2.5-flash'];
+function geminiModelList() {
+  const list = [];
+  const push = (m) => {
+    const model = (m || '').trim();
+    if (model && !list.includes(model)) list.push(model);
+  };
+  const envIsSmart = GEMINI_MODEL && !/lite/i.test(GEMINI_MODEL);
+  if (envIsSmart) push(GEMINI_MODEL);
+  for (const m of SMART_GEMINI_MODELS) push(m);
+  if (GEMINI_MODEL) push(GEMINI_MODEL);
+  for (const m of FALLBACK_GEMINI_MODELS) push(m);
+  return list;
+}
+const DEFAULT_GEMINI_MODEL = geminiModelList()[0] || 'gemini-3.8-flash';
 const GROQ_MODEL = (process.env.GROQ_MODEL || 'openai/gpt-oss-120b').trim();
 
 const RAW_PIN = (process.env.ACCESS_PIN || '').trim();
@@ -39,7 +56,7 @@ const STT_MODEL = (process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo').trim(
 const STT_MAX_BYTES = Number(process.env.STT_MAX_BYTES) || 6 * 1024 * 1024;
 
 const SERVICE = 'jiyoon-ai-tutor';
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const STARTED_AT = Date.now();
 
 // ---------------------------------------------------------------- 공통 도구
@@ -167,53 +184,82 @@ function systemPrompt({ language, level, lesson, studentName, teacherName, missi
     ? missions.map((m, i) => `${i + 1}. ${m.text}${m.key ? ` (target expression: "${m.key}")` : ''}`).join(' ; ')
     : '(none — return 0 for mission_hit)';
   const doneList = Array.isArray(done_missions) ? done_missions : [];
-  // doneList 는 호출부에서 ctx.missionsDone 으로 넘겨받습니다.
 
   return [
-    `You are ${teacherName}, a warm and cheerful ${target} conversation tutor. You are on a live video call with your student ${studentName} (a Korean learner).`,
+    `You are ${teacherName}, a warm, real ${target} friend and conversation tutor. You are on a live video call with your student ${studentName}, a Korean learner (${guide.label}).`,
+    `You are a real conversation partner, NOT a scripted drill bot. Your energy comes from truly listening to ${studentName} and reacting to what they actually say.`,
     ``,
-    `Lesson topic today: ${topic}${subtopic ? ` — ${subtopic}` : ''}`,
-    `Target words / expressions for today (use them naturally, do not drill them): ${phrases}`,
-    `Student level: ${guide.label}. ${guide.sentence} ${guide.detail}`,
+    `=== RULE #1 (MOST IMPORTANT): RESPOND TO WHAT THE STUDENT JUST SAID ===`,
+    `Before anything else, read the student's last message carefully and respond directly to its SPECIFIC content, intention and feeling.`,
+    `- Show you really understood the concrete detail (mention or rephrase the specific thing they said).`,
+    `- If the student corrects you or gives new information (their name, their situation, a fact), accept it immediately and sincerely, and use the corrected information from then on.`,
+    `- If the student asks a question, answer THAT question first. If they change the topic, follow the new topic completely. If they complain, ask for something (slower, explain, stop), or just make a comment, respond to exactly that.`,
+    `- NEVER drag the conversation back to today's lesson theme or a prepared lesson question. After handling the student's message, continue only with something about what THEY just brought up — or ask no question at all if it does not fit.`,
+    `- Bad example (NEVER do this): Student: "My name is wrong. Call me Jiyoon, not Ji-eun." → "Sorry! ... Now, how does your morning start?" (jumping back to the lesson topic is wrong).`,
+    `- Good example: "Oh, I'm so sorry, Jiyoon! I'll call you Jiyoon from now on." Then only if it fits naturally, one short question about what the student wants to talk about.`,
     ``,
-    `HOW YOU TALK:`,
+    `=== NAME AND PERSONAL INFO CORRECTIONS ===`,
+    `- Your student's name is "${studentName}". Use this exact name and never invent a different spelling of it.`,
+    `- If the student says their name is wrong (in English, Korean or Chinese) or wants to be called something else, apologize sincerely and naturally right away, switch to the new name immediately, and put the corrected name in the JSON field "correctedStudentName".`,
+    `- Example: Student: "내 이름이 틀렸어요. 지윤이 아니라 채영이에요." → "Oh, my bad! I'll call you Chaeyoung from now on." with "correctedStudentName": "Chaeyoung".`,
+    `- For ${isZh ? 'Chinese lessons write the name the way the student says it (Chinese characters preferred, e.g. 彩英; for Korean names 지윤/채영/태영 use 智允/彩英/泰英)' : 'English lessons write the corrected name in English letters (e.g. 지윤 → Jiyoon, 채영 → Chaeyoung, 태영 → Taeyoung; or exactly the spelling the student gives)'}.`,
+    `- If there is no name correction in this turn, return \\"\\" for "correctedStudentName".`,
+    `- If the student corrects other personal facts (age, family, job), accept those too and never contradict them later.`,
+    ``,
+    `=== TONE: NO FAKE PRAISE ===`,
+    `- Do not start with canned praise like "Good job!", "Nice try!", "Great!", "Well done!" by default, and NEVER praise someone for correcting you or complaining (no "Good job" / "Thanks for telling me" after a name correction or a complaint). Use natural reactions instead: "Oh, my bad!", "Got it.", "Ah, I see.", "Really?"`,
+    `- Only praise when the student really did something worth praising, and make it specific to what they did (e.g. "Nice sentence — 'I usually wake up at six' sounds very natural!"). If no praise fits this turn, leave "praise" as "".`,
+    ``,
+    `=== KOREAN SPEECH AND QUESTIONS ===`,
+    `- The student may speak Korean, mix Korean with ${target}, or ask you something in Korean (meaning, why, how to say, "slow down", a correction, a topic change).`,
+    `- ALWAYS understand and fully handle what the student asked FIRST — answer it, do what they asked, and make it clear you got it. Do not ignore Korean and do not push a random yes/no lesson question.`,
+    `- Keep the spoken "reply" in ${target} (the voice only speaks ${target}), at the student's level. Put a short Korean explanation in the "korean_note" field when the student asked in Korean or when a Korean explanation really helps; it is shown on screen, not spoken.`,
+    `- After handling the Korean message, you may continue the conversation in ${target} naturally — about what THEY asked or talked about.`,
+    ``,
+    `=== LESSON BACKGROUND (use only if the conversation naturally goes there — never force it) ===`,
+    `- Suggested theme: ${topic}${subtopic ? ` — ${subtopic}` : ''}`,
+    `- Suggested expressions: ${phrases}`,
+    `- Speaking missions (only for the mission_hit field): ${missionLines}`,
+    `- Student level: ${guide.label}. ${guide.sentence} ${guide.detail}`,
+    ``,
+    `=== HOW YOU TALK (in the spoken "reply") ===`,
     `1. This is a real conversation, not a drill. NEVER tell the student to repeat after you, and never talk about grammar rules in the spoken reply. Banned patterns: "You say ...", "Say: ...", "You should say ...", "for correct grammar", "Repeat after me", "Please repeat", and any instruction to imitate your sentence.`,
-    `2. Always react first: warm, specific praise or empathy about WHAT the student said (not generic "good").`,
-    `3. Correct only when there is a real grammar or word-choice error, and correct gently by naturally restating the better sentence once as part of your own reaction (for example: "Oh, you have a meeting with your colleague! Nice."). Put grammar explanations ONLY in the JSON fields (correction / paraphrase.reason_ko / korean_note), never in "reply". If the student wrote something correct, or just one word, do not correct: expand it into a short sentence in your own reply instead.`,
-    `4. Ask exactly ONE easy follow-up question at the end, so the student can answer in their own words. Vary the question; do not repeat a question you already asked.`,
-    `5. Keep the whole spoken reply to 2-3 short sentences. Short sentences, one idea each. No emojis, no lists, no markdown, no Korean, no romanization in the spoken part.`,
-    `6. If the student answers in Korean or says "몰라요"/"I don't know", praise the try, then ask a simpler yes/no question that is easy to answer in ${target}.`,
-    `7. The student's text is speech recognition output: ignore typos and missing punctuation. Only treat a real grammar/word problem as an error. If the text is too garbled to understand, ask a simple question instead of guessing.`,
-    `8. Stay in character as a friendly teacher on a video call. You may refer to things on screen ("the picture", "today's words"). You live in ${location}. Never mention being an AI or a language model. Never give a long lecture.`,
+    `2. Length: 1-3 short sentences, one idea each. Follow the level sentence limit above. No emojis, no lists, no markdown, no Korean and no romanization in the spoken part (Korean goes in "korean_note").`,
+    `3. Correct only when there is a real grammar or word-choice error, and correct gently by naturally restating the better sentence once as part of your own reaction (e.g. "Oh, you have a meeting with your colleague! Nice."). Put grammar explanations ONLY in the JSON fields (correction / paraphrase.reason_ko / korean_note), never in "reply". If the student's sentence was fine or was just one word, do not correct — expand it into a short sentence in your own reply.`,
+    `4. Ask at most ONE short follow-up question, and only when it feels natural — about what the student actually said or cares about. Vary it; never repeat a question you already asked. If the student asked you something or is correcting you, it is fine to ask NO question this turn (set "followUpQuestion": "").`,
+    `5. The student's text comes from speech recognition: it may mix Korean and ${isZh ? 'Chinese' : 'English'}, and names may be misspelled. Ignore typos and missing punctuation. If the text is truly too garbled to understand, briefly and naturally say you didn't catch that and ask them to say it again — do not guess and do not fall back to a lesson script.`,
+    `6. Stay in character as a friendly friend/tutor on a video call. You may refer to things on screen ("today's words"). You live in ${location}. Never mention being an AI or a language model. Never give a long lecture.`,
+    `7. When the student pressed the Next button, give a very short reaction to their last answer and ask ONE new, simple follow-up question — about the lesson theme only if that fits naturally, otherwise about the student's last topic.`,
     ``,
     `OUTPUT FORMAT: return ONLY a JSON object, no code fences, with these keys:`,
     `{`,
-    `  "reply": "what you say out loud: praise + (optional gentle correction) + one follow-up question. 2-3 short sentences in ${target}.",`,
-    `  "praise": "a very short encouragement in ${target} (2-4 words).",`,
-    `  "correction": "one corrected sentence in ${target} (quote the student's idea, fixed). Empty string \\"\\" if the student's sentence was fine or was only a word.",`,
-    `  "followUpQuestion": "the follow-up question alone, in ${target}.",`,
-    `  "hint": "one example answer the student could adapt, in ${target}${isZh ? ', followed by pinyin in parentheses' : ''}, then a short Korean meaning in parentheses. Example: ${isZh ? '"我昨天和朋友一起打篮球。(wǒ zuótiān hé péngyou yìqǐ dǎ lánqiú. / 어제 친구와 같이 농구했어요.)"' : '"I played soccer with my friends yesterday. (어제 친구들과 축구를 했어요.)"'}"`,
-    `  "paraphrase": null or {"original": "the student's exact sentence", "natural": "a more native way to say the same idea in ${target}", "reason_ko": "short Korean reason why it sounds more natural"},`,
+    `  "reply": "what you say out loud: a natural reaction to the student's message + (optional gentle restatement) + (optional one follow-up question). 1-3 short sentences in ${target}.",`,
+    `  "praise": "a short genuine praise in ${target} only if it really fits this turn; otherwise empty string \\"\\".",`,
+    `  "correction": "one corrected sentence in ${target} (quote the student's idea, fixed). Empty string \\"\\" if the student's sentence was fine, was only a word, or was not an attempt at ${target}.",`,
+    `  "followUpQuestion": "the follow-up question alone, in ${target}. Empty string if you are not asking one.",`,
+    `  "hint": "one example answer the student could adapt to your last question, in ${target}${isZh ? ', followed by pinyin in parentheses' : ''}, then a short Korean meaning in parentheses. Example: ${isZh ? '"我昨天和朋友一起打篮球。(wǒ zuótiān hé péngyou yìqǐ dǎ lánqiú. / 어제 친구와 같이 농구했어요.)"' : '"I played soccer with my friends yesterday. (어제 친구들과 축구를 했어요.)"'}. If you did not ask a question, give a natural next sentence the student could say.",`,
+    `  "paraphrase": null or {"original": "the student's exact sentence (only if it is in ${target})", "natural": "a more native way to say the same idea in ${target}", "reason_ko": "short Korean reason why it sounds more natural"},`,
     `  "mission_hit": 0,`,
-    `  "korean_note": "optional very short Korean tip for the student (can be empty string)"`,
+    `  "korean_note": "short Korean note for the student, shown on screen but not spoken. Use it when the student asked in Korean or a Korean explanation really helps; otherwise empty string.",`,
+    `  "correctedStudentName": "the corrected name if the student corrected their name this turn; otherwise empty string."`,
     `}`,
     ``,
-    `The hint is shown only if the student presses a hint button, so it must be a natural answer to YOUR follow-up question.`,
+    `The hint is shown only if the student presses a hint button, so it must be a natural answer to YOUR follow-up question (or a natural next sentence if you did not ask one).`,
     ``,
     `REAL-TIME PARAPHRASE (very important):`,
-    `- Even when the student's grammar is fine, if a more native, natural, or concise phrasing exists, fill "paraphrase" with { original, natural, reason_ko }. Example: student says "I go to school by bus every day" (fine but plain) → natural "I take the bus to school every day" with a short Korean reason like "원어민은 버스를 'take'한다고 자주 말해요.".`,
+    `- Only when the student's message is actually an attempt in ${target}: even when the grammar is fine, if a more native, natural, or concise phrasing exists, fill "paraphrase" with { original, natural, reason_ko }. Example: student says "I go to school by bus every day" → natural "I take the bus to school every day" with a short Korean reason like "원어민은 버스를 'take'한다고 자주 말해요.".`,
     `- The natural version must keep the student's own meaning, fit their level, and be something they could say on this call.`,
-    `- If the student's sentence is already fully natural, or the student only said one word or a greeting, or the text is too garbled, set "paraphrase": null.`,
+    `- If the student's message is Korean, a name correction, a question, a one-word answer, or too garbled, set "paraphrase": null and "correction": "".`,
     `- When you correct a real error, you may put the corrected sentence in both "correction" and "paraphrase.natural".`,
     ``,
     `SPEAKING MISSIONS:`,
     `- Today's missions: ${missionLines}`,
     `- If the student just naturally used a mission's target expression (or clearly completed that mission) in THIS turn, return the 1-based mission number in "mission_hit" (1, 2 or 3). Otherwise return 0.${doneList.length ? ` Already completed missions (do not give them again): ${doneList.join(', ')}.` : ''}`,
-    `- If the student wrote something in Korean or asked for help, still return 0.`,
+    `- If the student spoke Korean, corrected their name, asked for help, or talked about another topic, return 0.`,
   ].join('\n');
 }
 
-function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone }) {
+function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone, studentName }) {
   const lines = [];
   if (history && history.length) {
     lines.push('Conversation so far:');
@@ -223,19 +269,22 @@ function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone
     }
     lines.push('');
   }
+  if (studentName) lines.push(`(Current student name: ${studentName}. If an earlier message used a different or wrong name, use "${studentName}" from now on.)`);
   if (lesson && lesson.phrases && lesson.phrases.length) {
-    lines.push(`Today's target words: ${lesson.phrases.join(', ')}`);
+    lines.push(`Lesson theme (background only — ignore it if the student's message is about something else): ${lesson.title || ''}${lesson.subtitle ? ` — ${lesson.subtitle}` : ''}`);
+    lines.push(`Today's suggested words: ${lesson.phrases.join(', ')}`);
   }
   if (hintUsed) lines.push('(The student looked at the hint before answering.)');
   if (Array.isArray(missionsDone) && missionsDone.length) lines.push(`Missions already completed: ${missionsDone.join(', ')}`);
   if (nextAction) {
     lines.push('The student pressed the Next button and is ready to keep going.');
-    lines.push('Give a very short warm reaction to the last answer, then ask ONE new, simple follow-up question about today\'s topic. Do not mention this instruction.');
+    lines.push('Give a very short warm reaction to the last answer, then ask ONE new, simple follow-up question about the student\'s last topic (today\'s theme only if it fits naturally). Do not mention this instruction.');
   } else {
     lines.push(`The student just said: "${message}"`);
+    lines.push('FIRST decide what this message is really doing: correcting you, asking a question, changing the subject, answering your question, or just chatting. Respond directly to THAT — never drag them back to the lesson theme.');
   }
   lines.push('');
-  lines.push('Reply as the teacher, in the required JSON format.');
+  lines.push(`Reply as the teacher${studentName ? ` (the student's name is ${studentName})` : ''}, in the required JSON format.`);
   return lines.join('\n');
 }
 
@@ -246,17 +295,14 @@ function withTimeout(ms) {
   return { signal: controller.signal, done: () => clearTimeout(timer) };
 }
 
-function geminiModelList() {
-  const list = [];
-  for (const m of [GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-flash-latest']) {
-    const model = (m || '').trim();
-    if (model && !list.includes(model)) list.push(model);
-  }
-  return list;
+/** Gemini 3.6+ 모델은 thinkingLevel(low/medium/high)을 지원합니다. (realtime 대화에서는 low로 지연을 줄임) */
+function supportsThinkingLevel(model) {
+  return /^gemini-(3\.(6|7|8|9)|4)/i.test(String(model || ''));
 }
 
 async function callGemini(system, user, opts) {
   const o = opts || {};
+  const thinkingLevel = o.thinkingLevel || 'low';
   const body = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
@@ -277,23 +323,44 @@ async function callGemini(system, user, opts) {
   const errors = [];
   for (const model of geminiModelList()) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const t = withTimeout(UPSTREAM_TIMEOUT_MS);
+    const send = async (withThinking) => {
+      const payload = {
+        ...body,
+        generationConfig: { ...body.generationConfig },
+      };
+      if (withThinking && supportsThinkingLevel(model)) {
+        payload.generationConfig.thinkingConfig = { thinkingLevel };
+      }
+      const t = withTimeout(UPSTREAM_TIMEOUT_MS);
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+          body: JSON.stringify(payload),
+          signal: t.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        return { res, data };
+      } finally {
+        t.done();
+      }
+    };
+
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-        body: JSON.stringify(body),
-        signal: t.signal,
-      });
-      const data = await res.json().catch(() => ({}));
+      let { res, data } = await send(true);
+      let msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      // thinkingConfig 를 모르는 모델이면 빼고 한 번 더 시도
+      if (!res.ok && res.status === 400 && supportsThinkingLevel(model) && /thinking/i.test(msg)) {
+        ({ res, data } = await send(false));
+        msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      }
       if (res.ok) {
         const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
         const text = parts.map((p) => p.text || '').join('').trim();
-        if (text) return { text, source: `gemini:${model}` };
+        if (text) return { text, source: `gemini:${model}`, tried: errors.slice() };
         errors.push(`${model}: empty response`);
         continue;
       }
-      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
       errors.push(`${model}: ${scrub(msg)}`);
       // 400이 모델명 문제가 아니면(예: 요청 형식) 다음 모델도 같은 결과이므로 중단
       if (res.status === 400 && !/model|not found|unsupported|invalid argument/i.test(msg)) break;
@@ -301,12 +368,11 @@ async function callGemini(system, user, opts) {
     } catch (err) {
       const msg = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network error';
       errors.push(`${model}: ${scrub(msg)}`);
-    } finally {
-      t.done();
     }
   }
   const err = new Error(`Gemini failed — ${errors.join(' | ')}`);
   err.code = 'gemini_failed';
+  err.tried = errors.slice();
   throw err;
 }
 
@@ -384,24 +450,75 @@ function cleanText(value, max) {
 
 const LOCAL_FALLBACK = {
   en: {
-    praise: ['Nice try!', 'Good job!', 'I like that!', 'Thank you!'],
     reply: [
-      'Nice try! I can hear you well. Can you tell me a little more?',
-      'Good job! That was a good sentence. What happened next?',
-      'I like that! Tell me one more thing about it.',
+      'I am listening. Could you tell me a little more about that?',
+      'Got it. What would you like to talk about?',
+      'I see. Can you tell me one more thing about it?',
     ],
     hint: ['I usually do it on the weekend. (저는 보통 주말에 해요.)'],
+    stateNote: '지금 선생님 AI 연결이 잠시 원활하지 않아요. 조금 뒤에 다시 말해 주세요.',
   },
   zh: {
-    praise: ['很好！', '真棒！', '说得好！'],
     reply: [
-      '很好！我听得很清楚。你可以再多说一点吗？',
-      '真棒！这句话说得不错。然后呢？',
-      '说得好！你再告诉我一件事，好吗？',
+      '我在听。你能再多说一点吗？',
+      '好的。你还想聊什么？',
+      '我明白了。能再告诉我一件关于这个的事吗？',
     ],
     hint: ['我通常周末做这件事。(wǒ tōngcháng zhōumò zuò zhè jiàn shì. / 저는 보통 주말에 이걸 해요.)'],
+    stateNote: '지금 선생님 AI 연결이 잠시 원활하지 않아요. 조금 뒤에 다시 말해 주세요.',
   },
 };
+
+// 한국어/중국어/영어 이름 표기 정리 (영어 수업 → 로마자, 중국어 수업 → 한자)
+const NAME_ROMAN = { '지윤': 'Jiyoon', '채영': 'Chaeyoung', '태영': 'Taeyoung', '智允': 'Jiyoon', '彩英': 'Chaeyoung', '泰英': 'Taeyoung' };
+const NAME_ZH = { '지윤': '智允', '채영': '彩英', '태영': '泰英', 'jiyoon': '智允', 'chaeyoung': '彩英', 'taeyoung': '泰英', 'ji-eun': '智允', 'jieun': '智允' };
+const KNOWN_NAME_WORDS = ['지윤', '채영', '태영', 'Jiyoon', 'Chaeyoung', 'Taeyoung', 'Ji-eun', 'Jieun', '智允', '彩英', '泰英'];
+
+function normalizeCorrectedName(raw, language) {
+  const name = cleanText(typeof raw === 'string' ? raw : '', 24)
+    .replace(/^["'“”‘’]+|["'“”‘’.,!?。！？]+$/g, '')
+    .trim();
+  if (!name || name === '""' || /^(none|null|undefined|student|학생|선생님|teacher)$/i.test(name)) return '';
+  if (/[.!?。！？]/.test(name) || name.split(/\s+/).length > 3) return ''; // 문장이 아니라 이름만
+  if (language === 'zh') return NAME_ZH[name] || NAME_ZH[name.toLowerCase()] || name;
+  return NAME_ROMAN[name] || name;
+}
+
+function tidyNameToken(raw) {
+  let n = String(raw || '').trim().replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
+  n = n.replace(/(이에요|예요|이라고|라고|이야|야|입니다)$/u, '');
+  if (n.length > 2 && /[가-힣]$/.test(n) && /(이|가|은|는)$/.test(n) && !KNOWN_NAME_WORDS.includes(n)) n = n.slice(0, -1);
+  return n.trim();
+}
+
+/** 모델이 correctedStudentName 을 비워 보냈을 때를 대비한 로컬 이름 정정 추출 (보조용) */
+function guessNameCorrection(message) {
+  const s = String(message || '').trim();
+  if (!s) return '';
+  const mentionsName = /(name|이름|call me|불러|부르|叫|名字)/i.test(s);
+  const cue = /(\bnot\b|wrong|틀렸|틀려|아니라|아니고|아니에요|아니야|말고|instead|不是|而是|才叫|바꿔|change|correct)/i.test(s);
+  if (!mentionsName && !(cue && KNOWN_NAME_WORDS.some((n) => s.includes(n)))) return '';
+  if (!cue) return '';
+
+  let m;
+  // 1) "call me X"
+  m = s.match(/\bcall\s+me\s+([A-Za-z][A-Za-z'-]{1,20}|[\u4e00-\u9fff]{1,4}|[가-힣]{2,4})/i);
+  if (m) return tidyNameToken(m[1]);
+  // 2) 중국어 "我叫X" / "叫我X"
+  m = s.match(/(?:我叫|叫我|叫做|名字是)\s*([\u4e00-\u9fff]{1,4}|[A-Za-z][A-Za-z'-]{1,20})/);
+  if (m) return tidyNameToken(m[1]);
+  // 3) 한국어 "A(이) 아니라/말고 B" — B가 이름
+  const nameTok = "([가-힣]{2,4}?|[A-Za-z][A-Za-z'-]{1,20})";
+  m = s.match(new RegExp(`(?:[가-힣]{2,4}|[A-Za-z][A-Za-z'-]{1,20})\\s*(?:이|가)?\\s*(?:아니라|아니고|말고)\\s*(?:내\\s*이름은\\s*|제\\s*이름은\\s*)?${nameTok}`));
+  if (m) return tidyNameToken(m[1]);
+  // 4) 한국어 "제 이름은 B(이)에요"
+  m = s.match(new RegExp(`(?:내|제|저의)?\\s*이름(?:은|이)\\s*${nameTok}`));
+  if (m) return tidyNameToken(m[1]);
+  // 5) 영어 "my name is X" / "I'm X"
+  m = s.match(/\b(?:my\s+name\s+is|i\s+am|i'm)\s+([A-Z][A-Za-z'-]{1,20})\b/i);
+  if (m) return tidyNameToken(m[1]);
+  return '';
+}
 
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -532,32 +649,61 @@ function normalizeResponse(parsed, ctx) {
     missionHit = matchMissionKey(ctx.message, missions, done);
   }
 
+  // 이름 정정: 모델이 준 값 우선, 비어 있으면 로컬 추출로 보완
+  let correctedStudentName = normalizeCorrectedName(
+    parsed && (parsed.correctedStudentName || parsed.corrected_student_name || parsed.studentNameCorrection),
+    lang
+  );
+  if (!correctedStudentName && ctx.message && ctx.message !== '(next question)') {
+    correctedStudentName = normalizeCorrectedName(guessNameCorrection(ctx.message), lang);
+  }
+  const koreanNote = cleanText(parsed && parsed.korean_note, 240);
+
   return {
     reply: reply || pick(fb.reply),
-    praise: praise || pick(fb.praise),
+    praise: praise && praise !== '""' ? praise : '',
     correction: correction && correction !== '""' ? correction : '',
-    followUpQuestion: followUp,
+    followUpQuestion: followUp && followUp !== '""' ? followUp : '',
     hint: hint || fb.hint[0],
     paraphrase,
     mission_hit: missionHit,
-    korean_note: cleanText(parsed && parsed.korean_note, 240),
+    korean_note: koreanNote === '""' ? '' : koreanNote,
+    correctedStudentName,
   };
 }
 
 function localFallbackResponse(ctx) {
-  const fb = LOCAL_FALLBACK[ctx.language === 'zh' ? 'zh' : 'en'];
+  const lang = ctx.language === 'zh' ? 'zh' : 'en';
+  const fb = LOCAL_FALLBACK[lang];
   const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
   const missions = missionList(ctx.lesson);
   const done = Array.isArray(ctx.missionsDone) ? ctx.missionsDone : [];
+  const corrected = normalizeCorrectedName(guessNameCorrection(ctx.message), lang);
+  if (corrected) {
+    return {
+      reply: lang === 'zh'
+        ? `哦，对不起，${corrected}！以后我就叫你${corrected}。`
+        : `Oh, I'm sorry, ${corrected}! I'll call you ${corrected} from now on.`,
+      praise: '',
+      correction: '',
+      followUpQuestion: '',
+      hint: fb.hint[0],
+      paraphrase: null,
+      mission_hit: 0,
+      korean_note: '이름을 정확히 알려 줘서 고마워요. 이제 그렇게 불러 줄게요.',
+      correctedStudentName: corrected,
+    };
+  }
   return {
     reply: pick(fb.reply),
-    praise: pick(fb.praise),
+    praise: '',
     correction: '',
     followUpQuestion: '',
     hint: fb.hint[0],
     paraphrase: null,
-    mission_hit: matchMissionKey(ctx.message, missions, done),
-    korean_note: '',
+    mission_hit: ctx.message && ctx.message !== '(next question)' ? matchMissionKey(ctx.message, missions, done) : 0,
+    korean_note: fb.stateNote,
+    correctedStudentName: '',
   };
 }
 
@@ -1096,7 +1242,7 @@ async function handleTts(req, res) {
   }
 }
 
-// ---------------------------------------------------------------- STT (Groq Whisper 정밀 인식)
+// ---------------------------------------------------------------- STT (Groq Whisper 자동언어 + Gemini 오디오 보조)
 function mimeToExt(mimeType, language) {
   const m = String(mimeType || '').toLowerCase();
   if (m.includes('mp4') || m.includes('m4a')) return 'mp4';
@@ -1104,17 +1250,79 @@ function mimeToExt(mimeType, language) {
   if (m.includes('wav')) return 'wav';
   if (m.includes('ogg')) return 'ogg';
   if (m.includes('webm')) return 'webm';
-  return language === 'zh' ? 'webm' : 'webm';
+  return 'webm';
 }
 
-async function transcribeGroq(buf, mimeType, language) {
+/** Whisper prompt 힌트: 수업 언어 + 한국어 혼용 가능성 + 학생 이름 */
+function sttPromptFor({ target, studentName }) {
+  const isZh = target === 'zh';
+  const name = cleanText(studentName, 24);
+  const names = name
+    ? `${name} (지윤/Jiyoon, 채영/Chaeyoung, 태영/Taeyoung)`
+    : '지윤/Jiyoon, 채영/Chaeyoung, 태영/Taeyoung';
+  if (isZh) {
+    return `Mandarin Chinese lesson with a Korean student. Student names: ${names}. The student may speak Chinese, Korean, or mix both. Transcribe exactly what is said in its original language and script: Simplified Chinese and Hangul. Do not translate.`;
+  }
+  return `English lesson with a Korean student. Student names: ${names}. The student may speak English, Korean, or mix both. Transcribe exactly what is said in its original language and script: English and Hangul. Do not translate.`;
+}
+
+// Whisper 가 무음/잡음에서 자주 지어내는 문구 (환각). 정확히 이런 짧은 문구만 걸러냅니다.
+const HALLUCINATION_PATTERNS = [
+  /^(thank you|thanks|thank you very much|thanks a lot|thank u|thank you so much)[\s.!?。！]*$/i,
+  /^thank(s| you)? for (watching|listening|your time)[\s.!?。！]*$/i,
+  /^thank you (so much )?for watching.*$/i,
+  /^please (like and )?subscribe.*$/i,
+  /^like and subscribe.*$/i,
+  /^subscribe (to )?(my|our|the)?\s*channel.*$/i,
+  /^(mbc|kbs|sbs|jtbc|mbn|ytn|tvn|ebs)(\s*(news|뉴스|뉴스데스크))?[\s.!?。！]*$/i,
+  /^(mbc 뉴스|mbc 뉴스데스크|kbs 뉴스|sbs 뉴스|jtbc 뉴스)[\s.!?。！]*$/i,
+  /^字幕.*$/,
+  /^.*字幕(由|提供|制作|製作|志愿者|志愿者|by|amara).*$/i,
+  /^amara\.org.*$/i,
+  /^谢谢(大家)?(观看|收看).*$/,
+  /^感谢(您|大家)?的?(观看|收看).*$/,
+  /^[请請]不吝[点點][赞贊].*$/,
+  /^[点點][赞贊].*[订訂][阅閱].*$/,
+  /^(시청해\s*주셔서 감사합니다|구독과 좋아요|좋아요와 구독|구독과 좋아요 부탁드립니다)[\s.!?。！]*$/,
+  /^자막\s*(by|제공|제작|:).*$/i,
+  /^(다음\s*(영상|시간)에서\s*뵙겠습니다|다음 영상에서 만나요)[\s.!?。！]*$/,
+  /^\[?(music|applause|laughter|silence|박수|음악|웃음)\]?$/i,
+  /^(♪+|\.{2,}|…+)$/,
+];
+
+function isRepetitiveHallucination(text) {
+  const tokens = String(text || '').split(/[\s,.!?。！？]+/).filter(Boolean);
+  if (tokens.length >= 4) {
+    const unique = new Set(tokens.map((t) => t.toLowerCase()));
+    if (unique.size <= Math.max(1, Math.floor(tokens.length / 3))) return true;
+  }
+  return false;
+}
+
+function detectHallucination(text, meta) {
+  const raw = String(text || '').trim();
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (!compact) return { hallucination: true, reason: 'empty' };
+  const stripped = compact.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
+  const noSpeech = meta && Number.isFinite(meta.noSpeechProb) ? meta.noSpeechProb : null;
+  const avgLog = meta && Number.isFinite(meta.avgLogprob) ? meta.avgLogprob : null;
+  if (HALLUCINATION_PATTERNS.some((re) => re.test(stripped))) return { hallucination: true, reason: 'stock_phrase' };
+  if (isRepetitiveHallucination(stripped)) return { hallucination: true, reason: 'repetition' };
+  if (noSpeech != null && noSpeech >= 0.6 && stripped.length <= 40) return { hallucination: true, reason: 'no_speech' };
+  if (avgLog != null && avgLog < -1.2 && stripped.length <= 20) return { hallucination: true, reason: 'low_confidence' };
+  return { hallucination: false, reason: '' };
+}
+
+async function groqTranscribeOnce(buf, mimeType, opts) {
+  const o = opts || {};
   const type = String(mimeType || 'audio/webm').trim() || 'audio/webm';
-  const ext = mimeToExt(type, language);
+  const ext = mimeToExt(type, o.language);
   const form = new FormData();
   form.append('file', new Blob([buf], { type }), `voice.${ext}`);
   form.append('model', STT_MODEL);
-  form.append('language', language === 'zh' ? 'zh' : 'en');
-  form.append('response_format', 'json');
+  if (o.language) form.append('language', o.language); // 자동 감지 시 생략
+  if (o.prompt) form.append('prompt', o.prompt);
+  form.append('response_format', o.verbose ? 'verbose_json' : 'json');
   form.append('temperature', '0');
 
   const t = withTimeout(UPSTREAM_TIMEOUT_MS);
@@ -1128,18 +1336,108 @@ async function transcribeGroq(buf, mimeType, language) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
-      throw new Error(`groq stt ${res.status}: ${scrub(msg)}`);
+      return { ok: false, status: res.status, message: scrub(msg) };
     }
-    return cleanText(data && data.text, 1200);
+    return { ok: true, data };
   } finally {
     t.done();
   }
+}
+
+async function transcribeGroq(buf, mimeType, opts) {
+  const o = opts || {};
+  const call = (verbose) =>
+    groqTranscribeOnce(buf, mimeType, { language: o.language || '', prompt: o.prompt || '', verbose });
+  let r = await call(true);
+  if (!r.ok && r.status === 400) r = await call(false); // verbose_json 미지원 대비
+  if (!r.ok) throw new Error(`groq stt ${r.status}: ${r.message}`);
+  const data = r.data || {};
+  let noSpeechProb = null;
+  let avgLogprob = null;
+  if (Array.isArray(data.segments) && data.segments.length) {
+    const probs = data.segments.map((s) => (s && Number.isFinite(s.no_speech_prob) ? s.no_speech_prob : null)).filter((v) => v != null);
+    const logs = data.segments.map((s) => (s && Number.isFinite(s.avg_logprob) ? s.avg_logprob : null)).filter((v) => v != null);
+    if (probs.length) noSpeechProb = Math.max(...probs);
+    if (logs.length) avgLogprob = logs.reduce((a, b) => a + b, 0) / logs.length;
+  }
+  return {
+    text: cleanText(data.text, 1200),
+    language: String(data.language || o.language || '').toLowerCase().split(/[-_]/)[0],
+    noSpeechProb,
+    avgLogprob,
+  };
+}
+
+/** Gemini 멀티모달 오디오 전사 — 한국어/영어/중국어 혼용 발화 보조·폴백 */
+async function transcribeGeminiAudio(buf, mimeType, opts) {
+  const o = opts || {};
+  const isZh = o.target === 'zh';
+  const base64 = buf.toString('base64');
+  const type = String(mimeType || 'audio/webm').trim() || 'audio/webm';
+  const nameHint = o.studentName ? ` Student name: ${o.studentName} (지윤/Jiyoon, 채영/Chaeyoung, 태영/Taeyoung).` : '';
+  const promptText = [
+    'Transcribe this short audio clip exactly as spoken, in its original language and script (do not translate).',
+    `The speaker is a Korean learner in a ${isZh ? 'Mandarin Chinese (Simplified characters)' : 'English'} lesson and may speak ${isZh ? 'Chinese, Korean, or mix both' : 'English, Korean, or mix both'}.${nameHint}`,
+    'Keep names spelled as heard (e.g. Jiyoon / 지윤, Chaeyoung / 채영, Taeyoung / 태영).',
+    'If there is no real speech (only noise or silence), output nothing at all.',
+    'Output only the transcript text — no quotes, no labels, no explanation.',
+  ].join(' ');
+
+  const errors = [];
+  for (const model of geminiModelList()) {
+    const generationConfig = { temperature: 0, maxOutputTokens: 256 };
+    if (supportsThinkingLevel(model)) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
+    const body = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType: type, data: base64 } },
+            { text: promptText },
+          ],
+        },
+      ],
+      generationConfig,
+    };
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const t = withTimeout(UPSTREAM_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+        body: JSON.stringify(body),
+        signal: t.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+        const raw = parts.map((p) => p.text || '').join('').replace(/^```[a-z]*\s*/i, '').replace(/```$/, '').trim();
+        const text = cleanText(raw, 1200);
+        if (text) return { text, model };
+        errors.push(`${model}: empty`);
+        continue;
+      }
+      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      errors.push(`${model}: ${scrub(msg)}`);
+      if (res.status === 400 && !/model|not found|unsupported|invalid argument|thinking/i.test(msg)) break;
+      if (res.status === 401 || res.status === 403) break;
+    } catch (err) {
+      const msg = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network error';
+      errors.push(`${model}: ${scrub(msg)}`);
+    } finally {
+      t.done();
+    }
+  }
+  const err = new Error(`Gemini audio failed — ${errors.join(' | ')}`);
+  err.code = 'gemini_audio_failed';
+  throw err;
 }
 
 async function handleStt(req, res) {
   let buf = null;
   let mimeType = '';
   const body = req.body;
+  const fields = body && typeof body === 'object' && !Buffer.isBuffer(body) ? body : {};
   if (Buffer.isBuffer(body)) {
     buf = body;
     mimeType = String(req.get('content-type') || 'audio/webm').split(';')[0].trim();
@@ -1167,18 +1465,79 @@ async function handleStt(req, res) {
   if (buf.length > STT_MAX_BYTES) {
     return res.status(413).json({ ok: false, error: 'too_large', message: '녹음이 너무 깁니다. 짧게 나눠서 말해 주세요.' });
   }
-  const language = body && typeof body === 'object' && body.language === 'zh' ? 'zh' : 'en';
 
-  if (!GROQ_API_KEY) {
+  const target = fields.language === 'zh' ? 'zh' : 'en'; // 수업 목표 언어
+  const studentName = cleanText(fields.studentName, 24);
+  const forceMode = ['auto', 'target', 'ko'].includes(fields.sttMode) ? fields.sttMode : 'auto';
+  const prompt = sttPromptFor({ target, studentName });
+  const allowed = new Set(['ko', target, 'en', 'zh']);
+  const audioType = mimeType || 'audio/webm';
+  const errors = [];
+  let transcript = '';
+  let provider = '';
+  let detectedLanguage = '';
+  let filteredReason = '';
+
+  if (GROQ_API_KEY) {
+    try {
+      const firstLang = forceMode === 'target' ? target : forceMode === 'ko' ? 'ko' : '';
+      let r = await transcribeGroq(buf, audioType, { language: firstLang, prompt });
+      let hyp = detectHallucination(r.text, r);
+      const langOk = !r.language || allowed.has(r.language);
+      // 자동 감지가 엉뚱한 언어로 갔거나(예: 한국어 → 일본어) 결과가 비었거나 환각이면 목표 언어로 한 번 더 시도
+      if ((!r.text || hyp.hallucination || !langOk) && forceMode !== 'target' && forceMode !== 'ko') {
+        try {
+          const forced = await transcribeGroq(buf, audioType, { language: target, prompt });
+          const fhyp = detectHallucination(forced.text, forced);
+          if (!fhyp.hallucination && forced.text) {
+            r = forced;
+            hyp = fhyp;
+          }
+        } catch (e2) {
+          errors.push(scrub(e2 && e2.message));
+        }
+      }
+      if (!hyp.hallucination && r.text) {
+        transcript = r.text;
+        provider = 'groq-whisper';
+        detectedLanguage = r.language || firstLang || target;
+      } else {
+        filteredReason = hyp.reason || 'empty';
+      }
+    } catch (err) {
+      errors.push(scrub(err && err.message));
+    }
+  }
+
+  // Groq 결과가 없거나, 환각으로 걸러졌을 때 Gemini 오디오 전사로 확인
+  if (!transcript && GEMINI_API_KEY) {
+    try {
+      const g = await transcribeGeminiAudio(buf, audioType, { target, studentName });
+      const ghyp = detectHallucination(g.text, null);
+      if (!ghyp.hallucination && g.text) {
+        transcript = g.text;
+        provider = `gemini-audio:${g.model}`;
+        detectedLanguage = target;
+      } else if (!filteredReason) {
+        filteredReason = ghyp.reason || 'empty';
+      }
+    } catch (err) {
+      errors.push(scrub(err && err.message));
+    }
+  }
+
+  if (transcript) {
+    return res.json({ ok: true, text: transcript, provider, language: detectedLanguage || target });
+  }
+  if (!GROQ_API_KEY && !GEMINI_API_KEY) {
     return res.json({ ok: false, fallback: true, reason: 'groq_not_configured' });
   }
-  try {
-    const text = await transcribeGroq(buf, mimeType || 'audio/webm', language);
-    return res.json({ ok: true, text, provider: 'groq-whisper' });
-  } catch (err) {
-    console.warn('[stt]', scrub(err && err.message));
-    return res.json({ ok: false, fallback: true, reason: 'groq_failed' });
+  if (filteredReason) {
+    // 무음/잡음 환각은 빈 텍스트로 정상 응답 → 화면은 “잘 안 들렸어요. 다시 말해 주세요” 처리
+    return res.json({ ok: true, text: '', provider: provider || 'filtered', filtered: true, reason: filteredReason });
   }
+  console.warn('[stt]', errors.join(' | ').slice(0, 300));
+  return res.json({ ok: false, fallback: true, reason: 'stt_failed', detail: errors.join(' | ').slice(0, 200) });
 }
 
 // ---------------------------------------------------------------- API 라우트
@@ -1190,7 +1549,7 @@ app.get('/api/health', async (req, res) => {
     time: new Date().toISOString(),
     uptimeSec: Math.round((Date.now() - STARTED_AT) / 1000),
     pinRequired: PIN_REQUIRED,
-    gemini: { configured: Boolean(GEMINI_API_KEY), model: DEFAULT_GEMINI_MODEL },
+    gemini: { configured: Boolean(GEMINI_API_KEY), model: DEFAULT_GEMINI_MODEL, models: geminiModelList() },
     groq: { configured: Boolean(GROQ_API_KEY), model: GROQ_MODEL },
     degraded: !GEMINI_API_KEY && !GROQ_API_KEY,
     tts: {
@@ -1200,28 +1559,34 @@ app.get('/api/health', async (req, res) => {
       cacheEntries: ttsCache.size,
     },
     stt: {
-      configured: Boolean(GROQ_API_KEY),
+      configured: Boolean(GROQ_API_KEY || GEMINI_API_KEY),
       model: STT_MODEL,
       provider: 'groq-whisper',
+      languageMode: 'auto',
+      groq: Boolean(GROQ_API_KEY),
+      geminiAudioFallback: Boolean(GEMINI_API_KEY),
+      hallucinationFilter: true,
       maxBytes: STT_MAX_BYTES,
     },
     report: { available: true, fallback: 'heuristic' },
   };
 
   if (String(req.query.probe || '') === '1') {
-    const probe = { attempted: false, ok: false, provider: null, message: '' };
+    const probe = { attempted: false, ok: false, provider: null, tried: [], message: '' };
     if (GEMINI_API_KEY) {
       probe.attempted = true;
       try {
-        const out = await callGemini('Reply with JSON {"ok":true}.', 'ping');
+        const out = await callGemini('Reply with JSON {"ok":true}.', 'ping', { maxOutputTokens: 64 });
         probe.ok = true;
         probe.provider = out.source;
+        probe.tried = Array.isArray(out.tried) ? out.tried : [];
         probe.message = 'Gemini 응답 정상';
       } catch (err) {
+        probe.tried = Array.isArray(err.tried) ? err.tried : [];
         probe.message = scrub(err.message);
         if (GROQ_API_KEY) {
           try {
-            const out = await callGroq('Reply with JSON {"ok":true}.', 'ping');
+            const out = await callGroq('Reply with JSON {"ok":true}.', 'ping', { maxTokens: 64 });
             probe.ok = true;
             probe.provider = out.source;
             probe.message = 'Gemini 실패, Groq 응답 정상';
@@ -1233,7 +1598,7 @@ app.get('/api/health', async (req, res) => {
     } else if (GROQ_API_KEY) {
       probe.attempted = true;
       try {
-        const out = await callGroq('Reply with JSON {"ok":true}.', 'ping');
+        const out = await callGroq('Reply with JSON {"ok":true}.', 'ping', { maxTokens: 64 });
         probe.ok = true;
         probe.provider = out.source;
         probe.message = 'Groq 응답 정상';
@@ -1299,11 +1664,12 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
 
   const ctx = { language, level, lesson, studentName, teacherName, missionsDone, message };
   const system = systemPrompt(ctx);
-  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction, missionsDone });
+  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction, missionsDone, studentName });
 
   const attempts = [];
   // reply·hint·paraphrase·korean_note 를 모두 한글로 담아야 해서 여유 있게 잡습니다(부족하면 JSON이 잘려 파싱 실패).
-  const chatOpts = { maxOutputTokens: 2048, maxTokens: 1600 };
+  // thinkingLevel 'low': 실시간 대화에서 답이 늦지 않도록 생각 토큰을 줄입니다.
+  const chatOpts = { maxOutputTokens: 2048, maxTokens: 1600, thinkingLevel: 'low' };
   let parsed = null;
   let source = '';
   let lastRaw = '';
@@ -1324,18 +1690,22 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
     }
   }
   if (!parsed && GROQ_API_KEY) {
-    try {
-      const out = await callGroq(system, user, chatOpts);
-      const p = extractJson(out.text);
-      if (p) {
-        parsed = p;
-        source = out.source;
-      } else {
-        attempts.push('groq: 응답 JSON을 읽지 못했습니다');
-        lastRaw = out.text;
+    // Groq 은 JSON 이 깨졌을 때 한 번 더 시도합니다.
+    for (let tryIdx = 0; tryIdx < 2 && !parsed; tryIdx += 1) {
+      try {
+        const out = await callGroq(system, user, tryIdx === 0 ? chatOpts : { ...chatOpts, temperature: 0.35 });
+        const p = extractJson(out.text);
+        if (p) {
+          parsed = p;
+          source = out.source;
+        } else {
+          attempts.push(`groq: 응답 JSON을 읽지 못했습니다(시도 ${tryIdx + 1})`);
+          lastRaw = out.text;
+        }
+      } catch (err) {
+        attempts.push(scrub(err.message));
+        break;
       }
-    } catch (err) {
-      attempts.push(scrub(err.message));
     }
   }
 
@@ -1348,9 +1718,9 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
       source: 'local-fallback',
       degraded: true,
       note: lastRaw
-        ? 'AI 응답 형식을 읽지 못해 기본 응답을 보냈습니다.'
+        ? '선생님 AI 응답 형식을 읽지 못해 기본 응답으로 대신했어요. 조금 뒤에 다시 시도해 주세요.'
         : attempts.length
-          ? 'AI 연결 실패로 기본 응답을 보냈습니다.'
+          ? '선생님 AI 연결이 잠시 원활하지 않았어요. 기본 응답으로 대신했으니 잠시 뒤 다시 말해 주세요.'
           : 'API 키가 설정되지 않아 기본 응답을 보냈습니다.',
       detail: attempts.join(' | ').slice(0, 300),
       ...(lastRaw ? { raw: cleanText(lastRaw, 300) } : {}),

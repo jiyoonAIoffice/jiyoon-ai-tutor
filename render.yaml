@@ -17,7 +17,7 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-3.5-flash-lite
+        value: gemini-3.8-flash
       # 2) Groq 폴백 (무료) — Gemini가 실패하거나 키가 없을 때 사용
       - key: GROQ_API_KEY
         sync: false

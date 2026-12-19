@@ -652,6 +652,9 @@ input { font: inherit; }
   color: #2a7d63;
   margin-bottom: 2px;
 }
+.hist.student .hist-tag {
+  color: rgba(255, 255, 255, 0.88);
+}
 .hist.fix {
   align-self: stretch;
   background: #fff7e3;

@@ -1,10 +1,11 @@
 /* ============================================================
-   지윤 AI 화상 튜터 — 화면 동작 (v2.0.0)
+   지윤 AI 화상 튜터 — 화면 동작 (v2.1.0)
    - 실시간 화상수업 UI + MP3 선생님 목소리(/api/tts)
    - 손 안 대는 자동 대화(Hands-free): TTS가 끝나면 마이크 자동 시작
-     → MediaRecorder + Web Audio VAD(1.4초 무음 감지) → /api/stt(Groq Whisper)
+     → MediaRecorder + Web Audio VAD(1.8초 무음 감지) → /api/stt(Groq Whisper 자동언어)
      → 실패/미지원 시 브라우저 SpeechRecognition 자동 폴백
    - 실시간 교정 노트(원어민 표현 + 이유 + 🔊) / 오늘의 교재(Learn→Practice→Apply + 미션 3개)
+   - 이름 정정(correctedStudentName) 시 수업 세션 이름 즉시 갱신 · 수업 후 AI 성적표
    - 수업 종료 시 /api/report → 4영역 AI 성적표 + 복습 플래시카드, localStorage 저장(지난 성적표)
    ============================================================ */
 (function () {
@@ -14,11 +15,11 @@
   const $ = (id) => document.getElementById(id);
   const STORE_KEY = 'jiyoonTutor.v1';
   const SESSION_MINUTES = 20;
-  const VAD_SILENCE_MS = 1400;
-  const VAD_NO_SPEECH_MS = 9500;
+  const VAD_SILENCE_MS = 1800;
+  const VAD_NO_SPEECH_MS = 11000;
   const VAD_MAX_MS = 30000;
   const VAD_SPEECH_RMS = 0.035;
-  const SR_AUTO_SEND_MS = 1500;
+  const SR_AUTO_SEND_MS = 1700;
 
   // iOS/Safari 오디오 잠금 해제용 짧은 무음 WAV (0.025초)
   const SILENT_WAV = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YZABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
@@ -93,6 +94,8 @@
     reportCtx: null,
     sampleAudio: null,
     sampleToken: 0,
+    // v2.1: 수업 중 학생이 이름을 정정하면 이 세션에서만 새 이름으로 부릅니다
+    sessionStudentName: '',
   };
 
   /* ---------------------------------------------------------- 저장소 */
@@ -259,10 +262,30 @@
   function fillName(text, name) {
     return String(text || '').replace(/\{name\}/g, name || '');
   }
+  // 한국어 이름은 영어 수업에서 로마자로, 중국어 수업에서는 한자로 (역방향도 지원)
+  const NAME_MAPS = {
+    en: { '지윤': 'Jiyoon', '채영': 'Chaeyoung', '태영': 'Taeyoung', '智允': 'Jiyoon', '彩英': 'Chaeyoung', '泰英': 'Taeyoung' },
+    zh: {
+      '지윤': '智允', '채영': '彩英', '태영': '泰英',
+      'Jiyoon': '智允', 'Chaeyoung': '彩英', 'Taeyoung': '泰英',
+      'jiyoon': '智允', 'chaeyoung': '彩英', 'taeyoung': '泰英',
+    },
+  };
   function nameForLang(name, lang) {
-    if (lang !== 'zh') return name;
-    const map = { '지윤': '智允', '채영': '彩英', '태영': '泰英' };
+    const map = NAME_MAPS[lang === 'zh' ? 'zh' : 'en'];
     return map[name] || name;
+  }
+  function normalizeCorrectedName(raw, lang) {
+    const s = String(raw == null ? '' : raw).trim().replace(/^["'“”‘’]+|["'“”‘’.,!?。！？]+$/g, '');
+    if (!s || /^(none|null|student|학생|선생님|teacher)$/i.test(s)) return '';
+    return nameForLang(s, lang);
+  }
+  /** 이번 수업 세션에서 부를 이름 (이름 정정이 있으면 그 이름 우선) */
+  function studentDisplayName() {
+    return state.sessionStudentName || currentProfile().name;
+  }
+  function studentNameForClass() {
+    return nameForLang(studentDisplayName(), state.language);
   }
   let toastTimer = null;
   function toast(text, ms) {
@@ -1106,6 +1129,8 @@
           audioBase64: dataUrl,
           mimeType: blob.type || state.sttMime || 'audio/webm',
           language: state.language,
+          studentName: studentDisplayName(),
+          teacherName: teacher().aiName || teacher().name,
         }),
       });
       if (res.status === 401) {
@@ -1632,6 +1657,7 @@
     state.missionsDone = [];
     state.currentStudentEntry = null;
     state.report = null;
+    state.sessionStudentName = '';
     state.startedAt = Date.now();
     state.lastTurnAt = 0;
     stopWaveLoop();
@@ -1643,7 +1669,7 @@
 
     // 수업 화면 세팅
     $('lessonTitle').textContent = lessonTitle(lang, lesson);
-    $('lessonMeta').textContent = `${levelLabelFor(profile, lang)} · ${lessonMinutes(lesson)}분 · ${profile.name}의 수업`;
+    $('lessonMeta').textContent = `${levelLabelFor(profile, lang)} · ${lessonMinutes(lesson)}분 · ${studentDisplayName()}의 수업`;
     $('teacherPhoto').src = t.photo;
     $('teacherPhoto').alt = `${t.name} 선생님 화상 화면`;
     $('shareAvatar').src = t.photo;
@@ -1681,8 +1707,8 @@
     updateTeacherState();
     saveSettings();
 
-    const greeting = fillName(t.greeting, nameForLang(profile.name, lang));
-    const opening = fillName(lesson.opening, nameForLang(profile.name, lang));
+    const greeting = fillName(t.greeting, studentNameForClass());
+    const opening = fillName(lesson.opening, studentNameForClass());
     const spoken = `${greeting} ${opening}`;
     setShareText(spoken);
     state.shareCurrentText = spoken;
@@ -1776,7 +1802,7 @@
 
     const meta = {
       profileId: profile.id,
-      profileName: profile.name,
+      profileName: studentDisplayName(),
       language: lang,
       teacherName: t.nameKo || t.name,
       teacherId: t.id,
@@ -1794,7 +1820,7 @@
     const payload = {
       language: lang,
       level: profileLevel(profile),
-      studentName: nameForLang(profile.name, lang),
+      studentName: studentNameForClass(),
       lesson: {
         title: lesson.title,
         subtitle: lesson.subtitle || '',
@@ -2187,7 +2213,7 @@
     const payload = {
       language: state.language,
       level: profileLevel(profile),
-      studentName: nameForLang(profile.name, state.language),
+      studentName: studentNameForClass(),
       teacherName: t.aiName || t.name,
       lesson: {
         title: lesson.title,
@@ -2243,7 +2269,7 @@
 
     let studentEntry = null;
     if (!isNext) {
-      addHistoryBubble('student', text);
+      addHistoryBubble('student', text, { tag: '🎙 내가 한 말' });
       state.turns += 1;
       studentEntry = { role: 'student', text };
       state.history.push(studentEntry);
@@ -2285,6 +2311,19 @@
     const correction = String(data.correction || '').trim();
     const hint = String(data.hint || '').trim();
     const paraphrase = data.paraphrase && data.paraphrase.natural ? data.paraphrase : null;
+    const koreanNote = String(data.korean_note || '').trim() === '""' ? '' : String(data.korean_note || '').trim();
+
+    // v2.1: 학생이 이름을 정정(fixed correctedStudentName)하면 이번 수업 세션의 이름을 바로 바꿉니다.
+    const corrected = normalizeCorrectedName(data.correctedStudentName, state.language);
+    if (corrected && corrected !== studentNameForClass()) {
+      state.sessionStudentName = corrected;
+      const metaEl = $('lessonMeta');
+      if (metaEl && state.inClass) {
+        const lesson = currentLessonObj();
+        metaEl.textContent = `${levelLabelFor(currentProfile(), state.language)} · ${lessonMinutes(lesson)}분 · ${corrected}의 수업`;
+      }
+      toast(`앞으로 ${corrected}(이)라고 부를게요.`, 2600);
+    }
 
     const tagEl = $('shareTag');
     const showTag = praise && reply.toLowerCase().indexOf(praise.toLowerCase()) === -1;
@@ -2299,7 +2338,8 @@
 
     const isUtterance = !o.isNext && studentText && studentText !== '(next question)';
     const naturalText = (paraphrase && paraphrase.natural) || correction;
-    const reason = (paraphrase && paraphrase.reason_ko) || data.korean_note || '';
+    const reason = (paraphrase && paraphrase.reason_ko) || koreanNote || '';
+    const noteShownInFix = Boolean(paraphrase && paraphrase.reason_ko && koreanNote === paraphrase.reason_ko);
 
     if (isUtterance) {
       if (correction) {
@@ -2326,6 +2366,11 @@
       let hit = parseInt(data.mission_hit, 10);
       if (!Number.isFinite(hit) || hit < 1) hit = localMissionHit(studentText);
       if (hit >= 1) markMissionDone(hit);
+
+      // 한국어 메모(이름 정정·뜻 설명 등)는 화면에 보여 주되, 이미 교정 패널의 이유로 보인 내용과 같으면 생략
+      if (koreanNote && !noteShownInFix) {
+        addCard('hint', '🇰🇷 한국어 메모', koreanNote, '');
+      }
     }
 
     state.lastReply = { reply, hint, correction, paraphrase };
@@ -2363,7 +2408,7 @@
     removeHintCard();
     state.hints += 1;
     state.hintUsedForTurn = true;
-    addCard('hint', '💡 힌트 · 예시 답', fillName(hintText, nameForLang(currentProfile().name, state.language)), '그대로 읽지 않아도 괜찮아요. 내 상황에 맞게 바꿔 말해 보세요.');
+    addCard('hint', '💡 힌트 · 예시 답', fillName(hintText, studentNameForClass()), '그대로 읽지 않아도 괜찮아요. 내 상황에 맞게 바꿔 말해 보세요.');
   }
 
   function replayLast(slow) {

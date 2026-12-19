@@ -128,13 +128,15 @@ async function main() {
 
   const health = await (await fetch(`${base}/api/health`)).json();
   check('health.ok === true', health.ok === true);
-  check('version === 2.0.0', health.version === '2.0.0', health.version);
+  check('version === 2.1.0', health.version === '2.1.0', health.version);
   check('health.tts 엔진 노출', Boolean(health.tts && health.tts.engine), JSON.stringify(health.tts));
   check('health.stt 정보 노출 (키 없음이면 configured=false)', health.stt && health.stt.model === 'whisper-large-v3-turbo' && health.stt.configured === false, JSON.stringify(health.stt));
+  check('health.stt 자동언어·환각필터 표시', health.stt && health.stt.languageMode === 'auto' && health.stt.hallucinationFilter === true, JSON.stringify(health.stt));
   check('health.report 정보 노출', Boolean(health.report && health.report.available === true));
   check('키가 없으면 degraded === true', health.degraded === true);
   check('pinRequired === false (ACCESS_PIN 미설정)', health.pinRequired === false);
-  check('기본 Gemini 모델 노출', health.gemini && health.gemini.model === 'gemini-3.5-flash-lite', JSON.stringify(health.gemini));
+  check('기본 Gemini 모델은 상위 Flash(gemini-3.8-flash)', health.gemini && health.gemini.model === 'gemini-3.8-flash', JSON.stringify(health.gemini));
+  check('Gemini 모델 목록: 상위 모델 우선 + lite 폴백 포함', health.gemini && Array.isArray(health.gemini.models) && health.gemini.models[0] === 'gemini-3.8-flash' && health.gemini.models.includes('gemini-3.5-flash-lite'), JSON.stringify(health.gemini));
   check('health 응답에 키 값이 없음', !JSON.stringify(health).includes('AIza'));
 
   const indexRes = await fetch(`${base}/`);
@@ -155,6 +157,10 @@ async function main() {
   check('app.js 가 /api/tts 와 <audio> 재생을 사용', appJs.includes('/api/tts') && appJs.includes('ttsAudio'));
   check('app.js 에 speechSynthesis 폴백과 음량/무음모드 안내 존재', appJs.includes('speechSynthesis') && indexHtml.includes('음량/무음모드'));
   check('app.js 가 Hands-free(MediaRecorder + VAD + /api/stt + SR 폴백) 구현', appJs.includes('MediaRecorder') && appJs.includes('createAnalyser') && appJs.includes('/api/stt') && appJs.includes('SpeechRecognition'));
+  check('v2.1: VAD 무음 대기 1.8초', appJs.includes('VAD_SILENCE_MS = 1800'), 'VAD_SILENCE_MS=1800 아님');
+  check('v2.1: correctedStudentName 세션 이름 갱신 + STT studentName 전송', appJs.includes('correctedStudentName') && appJs.includes('studentName: studentDisplayName()') && appJs.includes('sessionStudentName'));
+  check('v2.1: 내가 한 말 말풍선 태그', appJs.includes('🎙 내가 한 말'));
+  check('v2.1: 한국어 이름 로마자/한자 매핑', appJs.includes("'지윤': 'Jiyoon'") && appJs.includes("'채영': '彩英'"));
   check('app.js 가 /api/report · localStorage 성적표 저장 · 플래시카드 구현', appJs.includes('/api/report') && appJs.includes('store.reports') && appJs.includes('flashcard'));
   const curriculumJs = await (await fetch(`${base}/curriculum.js`)).text();
   check('curriculum.js 에 Learn/Practice/Apply 단계와 미션 3개 포함', curriculumJs.includes('steps') && curriculumJs.includes('missions') && curriculumJs.includes('Learn'));
@@ -209,10 +215,50 @@ async function main() {
   check('chat.ok === true', chat.ok === true);
   check('chat.degraded === true (키 없음)', chat.degraded === true);
   check('chat.source === local-fallback', chat.source === 'local-fallback');
-  check('응답 필드 reply/praise/correction/hint/followUpQuestion/korean_note 존재',
-    ['reply', 'praise', 'correction', 'hint', 'followUpQuestion', 'korean_note'].every((k) => typeof chat[k] === 'string'),
+  check('응답 필드 reply/praise/correction/hint/followUpQuestion/korean_note/correctedStudentName 존재',
+    ['reply', 'praise', 'correction', 'hint', 'followUpQuestion', 'korean_note', 'correctedStudentName'].every((k) => typeof chat[k] === 'string'),
     JSON.stringify(chat).slice(0, 240));
+  check('v2.1: 로컬 폴백은 뻔한 칭찬을 강제하지 않음(praise 빈 문자열)', chat.praise === '', JSON.stringify(chat.praise));
+  check('v2.1: 로컬 폴백은 상태를 한국어 메모로 안내', chat.korean_note && chat.korean_note.includes('AI 연결'), JSON.stringify(chat.korean_note));
   check('응답에 paraphrase 필드 존재(null 허용) · mission_hit 숫자', (chat.paraphrase === null || typeof chat.paraphrase === 'object') && typeof chat.mission_hit === 'number', JSON.stringify(chat).slice(0, 240));
+
+  // v2.1 로컬 폴백 이름 정정 처리
+  const nameFixEn = await (
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatBody({ message: '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.' })),
+    })
+  ).json();
+  check('v2.1: 로컬 폴백 한국어 이름 정정 → correctedStudentName Chaeyoung', nameFixEn.correctedStudentName === 'Chaeyoung', JSON.stringify(nameFixEn));
+  check('v2.1: 로컬 폴백 이름 정정 응답에 새 이름 반영', nameFixEn.reply.includes('Chaeyoung') && nameFixEn.praise === '', nameFixEn.reply);
+
+  const nameFixEn2 = await (
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatBody({ message: 'My name is wrong. Call me Jiyoon, not Ji-eun.' })),
+    })
+  ).json();
+  check('v2.1: 로컬 폴백 영어 이름 정정 → correctedStudentName Jiyoon', nameFixEn2.correctedStudentName === 'Jiyoon', JSON.stringify(nameFixEn2));
+
+  const nameFixZh = await (
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatBody({ language: 'zh', studentName: '智允', message: '我不是智允，我叫彩英。' })),
+    })
+  ).json();
+  check('v2.1: 중국어 이름 정정 → correctedStudentName 彩英', nameFixZh.correctedStudentName === '彩英', JSON.stringify(nameFixZh));
+
+  const noNameFix = await (
+    await fetch(`${base}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(chatBody({ message: 'I wake up at six every morning.' })),
+    })
+  ).json();
+  check('v2.1: 일반 발화에는 correctedStudentName 이 빈 문자열', noNameFix.correctedStudentName === '', JSON.stringify(noNameFix.correctedStudentName));
 
   const missionChat = await (
     await fetch(`${base}/api/chat`, {

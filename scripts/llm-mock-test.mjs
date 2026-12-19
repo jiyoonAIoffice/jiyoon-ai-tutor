@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const PORT = 4621;
 process.env.PORT = String(PORT);
 process.env.GEMINI_API_KEY = 'test-gemini-key';
-process.env.GEMINI_MODEL = 'gemini-2.5-flash';
+process.env.GEMINI_MODEL = ''; // v2.1: 기본 모델 순서(상위 Flash 우선)를 그대로 사용
 process.env.GROQ_API_KEY = 'test-groq-key';
 process.env.ACCESS_PIN = '';
 process.env.UPSTREAM_TIMEOUT_MS = '4000';
@@ -37,7 +37,10 @@ function jsonRes(payload, status = 200) {
 
 let mode = 'gemini-ok';
 let sttMode = 'ok';
+let geminiAudioText = '我叫彩英，很高兴认识你。';
+let chatOverride = null;
 const geminiBodies = [];
+const geminiAudioBodies = [];
 const groqBodies = [];
 const groqSttCalls = [];
 
@@ -68,7 +71,20 @@ const chatGeminiMessy = '```json\n{\n' +
   '  "paraphrase": {"original": "Yesterday I go to work.", "natural": "I went to work yesterday.", "reason_ko": "어제 일은 과거형 went로 말해요."},\n' +
   '  "mission_hit": 2,\n' +
   '  "korean_note": "과거 시제를 기억해요!",\n' +
+  '  "correctedStudentName": ""\n' +
   '}\n```';
+
+const chatGeminiNameFix = JSON.stringify({
+  reply: "Oh, my bad! I'll call you Chaeyoung from now on.",
+  praise: '',
+  correction: '',
+  followUpQuestion: '',
+  hint: 'I like music. (나는 음악을 좋아해요.)',
+  paraphrase: null,
+  mission_hit: 0,
+  korean_note: '이제 채영이라고 부를게요.',
+  correctedStudentName: '채영',
+});
 
 const chatGroqContent = JSON.stringify({
   reply: '好棒！昨天我去上班了。你和谁一起去的？',
@@ -115,8 +131,28 @@ globalThis.fetch = async (url, opts = {}) => {
   const u = String(url);
 
   if (u.includes('generativelanguage.googleapis.com')) {
+    let reqBody = {};
+    try {
+      reqBody = JSON.parse(opts.body);
+    } catch (_e) {
+      reqBody = {};
+    }
+    const reqParts = (reqBody.contents && reqBody.contents[0] && reqBody.contents[0].parts) || [];
+    const audioPart = reqParts.find((p) => p && p.inlineData);
+    if (audioPart) {
+      // v2.1: Gemini 오디오 전사 요청
+      geminiAudioBodies.push({ url: u, body: reqBody, model: (u.match(/models\/([^:]+):/) || [])[1] });
+      if (mode === 'gemini-503' || mode === 'all-fail') {
+        return jsonRes({ error: { message: 'The model is currently overloaded. Please try again later.' } }, 503);
+      }
+      if (mode === 'gemini-audio-fail') {
+        return jsonRes({ error: { message: 'mock audio failure' } }, 500);
+      }
+      return jsonRes({ candidates: [{ content: { parts: [{ text: geminiAudioText }] } }] });
+    }
     const sys = systemOfGemini(opts);
-    geminiBodies.push({ url: u, body: opts.body, isReport: isReportSystem(sys) });
+    const model = (u.match(/models\/([^:]+):/) || [])[1] || '';
+    geminiBodies.push({ url: u, body: opts.body, isReport: isReportSystem(sys), model });
     if (mode === 'gemini-503' || mode === 'all-fail') {
       return jsonRes({ error: { message: 'The model is currently overloaded. Please try again later.' } }, 503);
     }
@@ -125,6 +161,9 @@ globalThis.fetch = async (url, opts = {}) => {
     }
     if (isReportSystem(sys)) {
       return jsonRes({ candidates: [{ content: { parts: [{ text: '```json\n' + reportGeminiMessy + '\n```' }] } }] });
+    }
+    if (chatOverride) {
+      return jsonRes({ candidates: [{ content: { parts: [{ text: chatOverride }] } }] });
     }
     return jsonRes({ candidates: [{ content: { parts: [{ text: chatGeminiMessy }] } }] });
   }
@@ -136,6 +175,7 @@ globalThis.fetch = async (url, opts = {}) => {
       method: opts.method,
       model: form && form.get ? form.get('model') : null,
       language: form && form.get ? form.get('language') : null,
+      prompt: form && form.get ? form.get('prompt') : null,
       response_format: form && form.get ? form.get('response_format') : null,
       file: form && form.get ? form.get('file') : null,
       auth: opts.headers && (opts.headers.Authorization || opts.headers.authorization),
@@ -144,7 +184,33 @@ globalThis.fetch = async (url, opts = {}) => {
     if (sttMode === 'fail') {
       return jsonRes({ error: { message: 'mock stt failure' } }, 500);
     }
-    return jsonRes({ text: entry.language === 'zh' ? '大家好，我叫彩英。' : 'Yesterday I played soccer with my friends.' });
+    const detected = entry.language || (/(中文|Mandarin Chinese)/.test(entry.prompt || '') ? 'zh' : 'en');
+    // 자동 감지가 엉뚱한 언어(일본어)로 간 상황
+    if (sttMode === 'wronglang' && !entry.language) {
+      return jsonRes({
+        text: 'こんにちは',
+        language: 'ja',
+        segments: [{ avg_logprob: -0.3, no_speech_prob: 0.05 }],
+      });
+    }
+    // Whisper 환각(무음에서 “Thank you.”) 상황
+    if (sttMode === 'hallucinate') {
+      return jsonRes({
+        text: 'Thank you.',
+        language: detected,
+        segments: [{ avg_logprob: -0.4, no_speech_prob: 0.2 }],
+      });
+    }
+    const text = detected === 'zh'
+      ? '大家好，我叫彩英。'
+      : detected === 'ko'
+        ? '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.'
+        : 'Yesterday I played soccer with my friends.';
+    return jsonRes({
+      text,
+      language: detected,
+      segments: [{ avg_logprob: -0.25, no_speech_prob: 0.03 }],
+    });
   }
 
   if (u.includes('api.groq.com')) {
@@ -264,13 +330,14 @@ async function main() {
   if (!up) process.exit(1);
 
   const health = await (await realFetch(`${base}/api/health`)).json();
-  check('health.version === 2.0.0', health.version === '2.0.0', health.version);
+  check('health.version === 2.1.0', health.version === '2.1.0', health.version);
+  check('health.gemini.model === gemini-3.8-flash (상위 Flash 우선)', health.gemini && health.gemini.model === 'gemini-3.8-flash', JSON.stringify(health.gemini));
   check('health.stt.configured === true (GROQ 키 있음)', health.stt && health.stt.configured === true);
   check('health 응답에 키 값이 없음', !JSON.stringify(health).includes('test-gemini-key') && !JSON.stringify(health).includes('test-groq-key'));
 
   const r1 = await chat(body());
   check('200 응답', r1.status === 200);
-  check('source = gemini:gemini-2.5-flash', r1.json.source === 'gemini:gemini-2.5-flash', r1.json.source);
+  check('source = gemini:gemini-3.8-flash', r1.json.source === 'gemini:gemini-3.8-flash', r1.json.source);
   check('reply 파싱', r1.json.reply.startsWith('Good try!'), r1.json.reply);
   check('correction 파싱', r1.json.correction === 'Yesterday I went to work.', r1.json.correction);
   check('hint 파싱', r1.json.hint.includes('coworker'), r1.json.hint);
@@ -278,6 +345,7 @@ async function main() {
   check('paraphrase 객체 정규화 { original, natural, reason_ko }', r1.json.paraphrase && r1.json.paraphrase.original === 'Yesterday I go to work.' && r1.json.paraphrase.natural === 'I went to work yesterday.' && r1.json.paraphrase.reason_ko.includes('went'), JSON.stringify(r1.json.paraphrase));
   check('mission_hit === 2 (1-based index)', r1.json.mission_hit === 2, String(r1.json.mission_hit));
   check('korean_note 파싱', r1.json.korean_note === '과거 시제를 기억해요!', r1.json.korean_note);
+  check('correctedStudentName 필드 빈 문자열로 존재', r1.json.correctedStudentName === '', JSON.stringify(r1.json.correctedStudentName));
   check('degraded=false', r1.json.degraded === false);
 
   const firstGemini = geminiBodies.find((b) => !b.isReport);
@@ -285,17 +353,36 @@ async function main() {
   check('프롬프트: 따라 하기 금지 규칙 포함', sentSystem.includes('NEVER tell the student to repeat'));
   check('프롬프트: 힌트 별도 제공 규칙 포함', sentSystem.includes('hint is shown only if the student presses a hint button'));
   check('프롬프트: 레벨 2 문장 길이 제한 반영', sentSystem.includes('2단계 기초') && sentSystem.includes('7 words'));
-  check('프롬프트: 오늘 주제/표현 반영', sentSystem.includes('A Busy Morning') && sentSystem.includes('wake up'));
+  check('프롬프트: 오늘 주제/표현은 배경으로만 반영', sentSystem.includes('A Busy Morning') && sentSystem.includes('wake up') && sentSystem.includes('LESSON BACKGROUND'));
+  check('프롬프트 v2.1: 1순위 = 학생이 방금 한 말의 구체적 내용에 반응', sentSystem.includes('RULE #1') && sentSystem.includes('RESPOND TO WHAT THE STUDENT JUST SAID') && sentSystem.includes('NEVER drag the conversation back'));
+  check('프롬프트 v2.1: 이름 정정 규칙 + correctedStudentName 필드', sentSystem.includes('NAME AND PERSONAL INFO CORRECTIONS') && sentSystem.includes('"correctedStudentName"'));
+  check('프롬프트 v2.1: 어색한 칭찬 강제 금지', sentSystem.includes('NO FAKE PRAISE') && sentSystem.includes('leave "praise" as'));
+  check('프롬프트 v2.1: 한국어 질문은 먼저 해결하고 korean_note 로 설명', sentSystem.includes('KOREAN SPEECH AND QUESTIONS') && sentSystem.includes('FIRST') && sentSystem.includes('korean_note'));
   check('프롬프트: REAL-TIME PARAPHRASE 규칙 + 출력 필드 포함', sentSystem.includes('REAL-TIME PARAPHRASE') && sentSystem.includes('"paraphrase"'));
   check('프롬프트: SPEAKING MISSIONS + mission_hit 필드 포함', sentSystem.includes('SPEAKING MISSIONS') && sentSystem.includes('"mission_hit"') && sentSystem.includes('아침에 마시는 것을 말해 보세요'));
   check('요청: responseMimeType = application/json', JSON.parse(firstGemini.body).generationConfig.responseMimeType === 'application/json');
   check('요청: maxOutputTokens 상향(>=800)', JSON.parse(firstGemini.body).generationConfig.maxOutputTokens >= 800, String(JSON.parse(firstGemini.body).generationConfig.maxOutputTokens));
+  check('요청 v2.1: 상위 Flash 모델에는 thinkingLevel low 적용', JSON.parse(firstGemini.body).generationConfig.thinkingConfig && JSON.parse(firstGemini.body).generationConfig.thinkingConfig.thinkingLevel === 'low', firstGemini.model);
+  check('요청: 상위 Flash 모델을 먼저 호출', firstGemini.model === 'gemini-3.8-flash', firstGemini.model);
   check('키는 헤더로만 전달(본문에 없음)', !firstGemini.body.includes('test-gemini-key'));
 
   const sentUser = JSON.parse(firstGemini.body).contents[0].parts[0].text;
   check('요청: 학생 발화 포함', sentUser.includes('Yesterday I go to work.'));
   check('요청: 힌트 사용 표시', sentUser.includes('looked at the hint'));
   check('요청: 대화 히스토리 포함', sentUser.includes('I wake up at six.'));
+  check('요청 v2.1: 학생 이름 재확인 + 맥락 이탈 방지 지시', sentUser.includes('Current student name: 지윤') && sentUser.includes('never drag them back to the lesson theme'));
+
+  console.log('\n[1b] v2.1 이름 정정 → correctedStudentName 정규화');
+  chatOverride = chatGeminiNameFix;
+  const rn = await chat(body({ studentName: 'Jiyoon', message: '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.' }));
+  check('영어 수업 이름 정정: correctedStudentName 채영 → Chaeyoung 정규화', rn.json.correctedStudentName === 'Chaeyoung', JSON.stringify(rn.json.correctedStudentName));
+  check('이름 정정 답변: 빈 praise 유지(억지 칭찬 없음)', rn.json.praise === '', JSON.stringify(rn.json.praise));
+  check('이름 정정 답변: 사과/새 이름 발화 + korean_note', rn.json.reply.includes('Chaeyoung') && rn.json.korean_note.includes('채영'), rn.json.reply);
+  const rnZh = await chat(body({ language: 'zh', studentName: '智允', message: '我不是智允，我叫彩英。' }));
+  check('중국어 수업 이름 정정: correctedStudentName 彩英', rnZh.json.correctedStudentName === '彩英', JSON.stringify(rnZh.json.correctedStudentName));
+  chatOverride = null;
+  const rn2 = await chat(body({ message: '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.' }));
+  check('모델이 correctedStudentName 을 비워도 로컬 추출로 보완(Chaeyoung)', rn2.json.correctedStudentName === 'Chaeyoung', JSON.stringify(rn2.json.correctedStudentName));
 
   console.log('\n[2] Gemini 실패 → Groq 폴백 (중국어)');
   mode = 'gemini-503';
@@ -304,7 +391,7 @@ async function main() {
   check('source = groq:openai/gpt-oss-120b', r2.json.source === 'groq:openai/gpt-oss-120b', r2.json.source);
   check('중국어 응답 파싱', /[\u4e00-\u9fff]/.test(r2.json.reply), r2.json.reply);
   check('Groq 폴백에도 paraphrase 정규화', r2.json.paraphrase && r2.json.paraphrase.natural === '我昨天去上班了。', JSON.stringify(r2.json.paraphrase));
-  check('Gemini 모델 폴백 시도(2.5 → 다른 모델)', geminiBodies.filter((b) => !b.isReport).length >= 2, String(geminiBodies.length));
+  check('Gemini 상위 모델 실패 시 다음 모델로 폴백 시도', geminiBodies.filter((b) => !b.isReport).length >= 2, String(geminiBodies.length));
   check('Groq 요청에 system/user 메시지', JSON.parse(groqBodies[0].body).messages.length === 2);
 
   console.log('\n[3] Gemini 형식 오류 → 기본 응답으로 안전 처리');
@@ -329,22 +416,28 @@ async function main() {
   const r6 = await chat(body({ history: 'not-an-array', message: 'hi' }));
   check('history 형식 오류에도 200', r6.status === 200);
 
-  console.log('\n[6] POST /api/stt (Groq Whisper 목업)');
+  console.log('\n[6] POST /api/stt (Groq Whisper 자동언어 + 프롬프트 + 환각필터 + Gemini 보조)');
+  mode = 'gemini-ok';
   const audioB64 = Buffer.alloc(1600, 3).toString('base64');
-  const s1 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en' });
+  sttMode = 'ok';
+  geminiAudioText = '我叫彩英，很高兴认识你。';
+  const sttStart = groqSttCalls.length;
+  const s1 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
   check('200 + ok:true + provider groq-whisper', s1.status === 200 && s1.json.ok === true && s1.json.provider === 'groq-whisper', JSON.stringify(s1.json));
   check('전사 텍스트 반환', s1.json.text === 'Yesterday I played soccer with my friends.', s1.json.text);
-  const call1 = groqSttCalls[0];
+  const call1 = groqSttCalls[sttStart];
   check('Groq Whisper 엔드포인트로 전송', Boolean(call1 && call1.url === 'https://api.groq.com/openai/v1/audio/transcriptions'));
   check('model = whisper-large-v3-turbo', call1 && call1.model === 'whisper-large-v3-turbo', String(call1 && call1.model));
-  check('language = en · response_format = json', call1 && call1.language === 'en' && call1.response_format === 'json', JSON.stringify({ l: call1 && call1.language, r: call1 && call1.response_format }));
+  check('v2.1: language 강제 안 함(자동 감지)', call1 && call1.language === null, String(call1 && call1.language));
+  check('v2.1: response_format = verbose_json (언어 감지 확률 확인)', call1 && call1.response_format === 'verbose_json', String(call1 && call1.response_format));
+  check('v2.1: prompt 힌트에 학생 이름 + 한국어 혼용 안내 + 수업 언어 포함', call1 && /지윤/.test(call1.prompt || '') && /Korean/.test(call1.prompt || '') && /English/.test(call1.prompt || ''), String(call1 && call1.prompt));
   check('file 파트가 Blob/File 로 첨부됨', call1 && call1.file && typeof call1.file === 'object' && typeof call1.file.size === 'number' && call1.file.size === 1600, String(call1 && call1.file && call1.file.size));
   check('Authorization Bearer 헤더 사용', call1 && call1.auth === 'Bearer test-groq-key');
 
-  const s2 = await stt({ audioBase64: `data:audio/mp4;base64,${audioB64}`, language: 'zh' });
-  check('data URL + zh 언어 전사', s2.status === 200 && s2.json.ok === true && s2.json.text.includes('彩英'), JSON.stringify(s2.json));
-  const call2 = groqSttCalls[1];
-  check('zh 요청은 language=zh', call2 && call2.language === 'zh', String(call2 && call2.language));
+  const s2 = await stt({ audioBase64: `data:audio/mp4;base64,${audioB64}`, language: 'zh', studentName: '채영' });
+  check('data URL + zh 수업 전사', s2.status === 200 && s2.json.ok === true && s2.json.text.includes('彩英'), JSON.stringify(s2.json));
+  const call2 = groqSttCalls[sttStart + 1];
+  check('v2.1: zh 수업도 자동 감지(language 없음) + 중문 프롬프트', call2 && call2.language === null && /Mandarin Chinese/.test(call2.prompt || '') && /채영/.test(call2.prompt || ''), JSON.stringify({ l: call2 && call2.language, p: call2 && call2.prompt && call2.prompt.slice(0, 60) }));
 
   const rawRes = await realFetch(`${base}/api/stt`, {
     method: 'POST',
@@ -354,15 +447,43 @@ async function main() {
   const rawJson = await rawRes.json();
   check('raw audio 본문도 전사', rawRes.status === 200 && rawJson.ok === true && rawJson.provider === 'groq-whisper');
 
-  sttMode = 'fail';
-  const s3 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en' });
-  check('Groq STT 실패 → 200 { ok:false, fallback:true }', s3.status === 200 && s3.json.ok === false && s3.json.fallback === true, JSON.stringify(s3.json));
+  // 자동 감지가 엉뚱한 언어로 갔을 때 → 목표 언어 강제 재시도
+  sttMode = 'wronglang';
+  const wrongStart = groqSttCalls.length;
+  const s4 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
+  check('자동 감지가 ja → 목표 언어(en) 강제 재시도로 정상 전사', s4.json.ok === true && s4.json.text === 'Yesterday I played soccer with my friends.', JSON.stringify(s4.json));
+  check('1차 자동 감지엔 language 없음, 2차 재시도엔 language=en', groqSttCalls[wrongStart] && groqSttCalls[wrongStart].language === null && groqSttCalls[wrongStart + 1] && groqSttCalls[wrongStart + 1].language === 'en', JSON.stringify({ a: groqSttCalls[wrongStart] && groqSttCalls[wrongStart].language, b: groqSttCalls[wrongStart + 1] && groqSttCalls[wrongStart + 1].language }));
   sttMode = 'ok';
+
+  // Whisper 환각(무음에서 "Thank you.") 필터
+  sttMode = 'hallucinate';
+  geminiAudioText = '';
+  const s5 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
+  check('v2.1: 무음 환각 "Thank you." → 빈 텍스트로 필터(filtered:true)', s5.status === 200 && s5.json.ok === true && s5.json.text === '' && s5.json.filtered === true, JSON.stringify(s5.json));
+  sttMode = 'ok';
+  geminiAudioText = '我叫彩英，很高兴认识你。';
+
+  // Groq 실패 → Gemini 오디오 전사 폴백
+  sttMode = 'fail';
+  const gemStart = geminiAudioBodies.length;
+  const s6 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
+  check('v2.1: Groq 실패 → Gemini 오디오 전사 보조로 폴백', s6.status === 200 && s6.json.ok === true && /^gemini-audio:/.test(s6.json.provider || '') && s6.json.text.includes('彩英'), JSON.stringify(s6.json));
+  const gReq = geminiAudioBodies[gemStart];
+  check('v2.1: Gemini 오디오 요청에 inlineData(audio) + gemini-3.8-flash', Boolean(gReq && gReq.model === 'gemini-3.8-flash' && JSON.stringify(gReq.body).includes('inlineData')), JSON.stringify({ m: gReq && gReq.model }));
+  sttMode = 'ok';
+
+  // 두 모두 실패 → fallback
+  sttMode = 'fail';
+  mode = 'gemini-503';
+  const s3 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en' });
+  check('모두 실패 → 200 { ok:false, fallback:true }', s3.status === 200 && s3.json.ok === false && s3.json.fallback === true, JSON.stringify(s3.json));
+  sttMode = 'ok';
+  mode = 'gemini-ok';
 
   console.log('\n[7] POST /api/report (Gemini 정상 → 점수/배열 정규화)');
   mode = 'gemini-ok';
   const rep1 = await report(reportPayload());
-  check('200 + ok:true + source gemini', rep1.status === 200 && rep1.json.ok === true && rep1.json.source === 'gemini:gemini-2.5-flash', JSON.stringify(rep1.json).slice(0, 160));
+  check('200 + ok:true + source gemini', rep1.status === 200 && rep1.json.ok === true && rep1.json.source === 'gemini:gemini-3.8-flash', JSON.stringify(rep1.json).slice(0, 160));
   check('점수 정수 0-100 클램프 (accuracy 89, fluency 100, vocabulary 0, naturalness 84, overall 100)',
     rep1.json.scores.accuracy === 89 && rep1.json.scores.fluency === 100 && rep1.json.scores.vocabulary === 0 && rep1.json.scores.naturalness === 84 && rep1.json.scores.overall === 100,
     JSON.stringify(rep1.json.scores));
