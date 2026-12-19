@@ -1708,7 +1708,8 @@ app.get('/api/health', async (req, res) => {
     } else if (GEMINI_API_KEY) {
       probe.attempted = true;
       try {
-        const out = await callGemini('Reply with JSON {"ok":true}.', 'ping', { maxOutputTokens: 64 });
+        // 진단이 너무 오래 걸리지 않게 모델당 8초 제한
+        const out = await callGemini('Reply with JSON {"ok":true}.', 'ping', { maxOutputTokens: 64, timeoutMs: 8000 });
         probe.ok = true;
         probe.provider = out.source;
         probe.ms = out.ms;
