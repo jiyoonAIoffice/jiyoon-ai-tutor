@@ -103,7 +103,7 @@ GEMINI_API_KEY=발급받은키 npm start
 
 ```bash
 npm run smoke              # 서버·정적 파일·응답 형식·TTS MP3·STT/성적표 폴백·PIN 동작 (89개 확인)
-node scripts/llm-mock-test.mjs   # Groq 1순위·Gemini 폴백·프롬프트·이름 정정·paraphrase·mission_hit·/api/report·/api/stt(자동언어·환각필터·Gemini 보조)·진단 프로브 목업 (99개 확인)
+node scripts/llm-mock-test.mjs   # Groq 1순위·Gemini 폴백·프롬프트·이름 정정·paraphrase·mission_hit·/api/report·/api/stt(자동언어·환각필터·Gemini 보조)·진단 프로브 목업 (101개 확인)
 ```
 
 `/api/health?probe=1` 을 열면 **실제 키가 살아 있는지**까지 확인합니다(키 값은 노출되지 않음).

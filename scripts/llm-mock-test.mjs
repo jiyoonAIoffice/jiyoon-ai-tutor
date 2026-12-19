@@ -417,8 +417,14 @@ async function main() {
   check('영어 수업 이름 정정: correctedStudentName 채영 → Chaeyoung 정규화', rn.json.correctedStudentName === 'Chaeyoung', JSON.stringify(rn.json.correctedStudentName));
   check('이름 정정 답변: 빈 praise 유지(억지 칭찬 없음)', rn.json.praise === '', JSON.stringify(rn.json.praise));
   check('이름 정정 답변: 사과/새 이름 발화 + korean_note', rn.json.reply.includes('Chaeyoung') && rn.json.korean_note.includes('채영'), rn.json.reply);
+  const nameTurnGem = geminiBodies.filter((b) => !b.isReport).pop();
+  const nameTurnUser = JSON.parse(nameTurnGem.body).contents[0].parts[0].text;
+  check('이름 정정 턴에는 정정 지시 추가(레슨 질문으로 돌아가지 말 것)', nameTurnUser.includes('looks like a correction') && nameTurnUser.includes('Do NOT return to the lesson question'), nameTurnUser.slice(0, 140));
   const rnZh = await chat(body({ language: 'zh', studentName: '智允', message: '我不是智允，我叫彩英。' }));
   check('중국어 수업 이름 정정: correctedStudentName 彩英', rnZh.json.correctedStudentName === '彩英', JSON.stringify(rnZh.json.correctedStudentName));
+  chatOverride = JSON.stringify({ reply: 'Got it!', praise: '', correction: '', followUpQuestion: '', hint: '', paraphrase: null, mission_hit: 1, korean_note: '학생이 이름을 수정했으므로 호칭을 바꿉니다.', correctedStudentName: '' });
+  const rnMeta = await chat(body({ message: 'Hello there' }));
+  check('내부 추론이 섞인 korean_note 는 화면에 보내지 않음', rnMeta.json.korean_note === '', JSON.stringify(rnMeta.json.korean_note));
   chatOverride = null;
   const rn2 = await chat(body({ message: '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.' }));
   check('모델이 correctedStudentName 을 비워도 로컬 추출로 보완(Chaeyoung)', rn2.json.correctedStudentName === 'Chaeyoung', JSON.stringify(rn2.json.correctedStudentName));

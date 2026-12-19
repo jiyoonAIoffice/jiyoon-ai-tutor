@@ -200,6 +200,7 @@ function systemPrompt({ language, level, lesson, studentName, teacherName, missi
     `=== NAME AND PERSONAL INFO CORRECTIONS ===`,
     `The student's name is "${studentName}". Never invent another spelling of it. If they say their name is wrong or want to be called something else, apologize sincerely and naturally right away, use the new name immediately, and put it in "correctedStudentName".`,
     `- Example: "내 이름이 틀렸어요. 지윤이 아니라 채영이에요." → "Oh, my bad! I'll call you Chaeyoung from now on." with "correctedStudentName": "Chaeyoung".`,
+    `- CRITICAL: In a correction turn, answer ONLY the correction — apologize, accept the new name, and at most ask a brand-new question about what the student wants to talk about. NEVER go back to an earlier lesson question or topic (e.g. do not add "How does your morning start?").`,
     `- ${isZh ? 'Chinese lessons: use the Chinese characters they prefer (Korean names 지윤/채영/태영 → 智允/彩英/泰英).' : 'English lessons: write the name in English letters (지윤 → Jiyoon, 채영 → Chaeyoung, 태영 → Taeyoung, or the spelling the student gives).'}`,
     `- No name correction this turn → "correctedStudentName": "". Also accept corrections of other personal facts (age, family, job).`,
     ``,
@@ -235,7 +236,7 @@ function systemPrompt({ language, level, lesson, studentName, teacherName, missi
     `  "hint": "one example answer the student could adapt to your last question, in ${target}${isZh ? ', followed by pinyin in parentheses' : ''}, then a short Korean meaning in parentheses. Example: ${isZh ? '"我昨天和朋友一起打篮球。(wǒ zuótiān hé péngyou yìqǐ dǎ lánqiú. / 어제 친구와 같이 농구했어요.)"' : '"I played soccer with my friends yesterday. (어제 친구들과 축구를 했어요.)"'}. If you asked no question, give a natural next sentence the student could say.",`,
     `  "paraphrase": null or {"original": "the student's exact sentence (only if it is in ${target})", "natural": "a more native way to say the same idea in ${target}", "reason_ko": "short Korean reason why it sounds more natural"},`,
     `  "mission_hit": 0,`,
-    `  "korean_note": "short Korean note for the student, shown on screen but not spoken; empty string unless a Korean explanation helps.",`,
+    `  "korean_note": "short Korean note TO the student, shown on screen but not spoken; empty string unless a Korean explanation helps. Never describe your reasoning, instructions or what you will do.",`,
     `  "correctedStudentName": "the corrected name if the student corrected their name this turn; otherwise empty string."`,
     `}`,
     ``,
@@ -253,7 +254,7 @@ function systemPrompt({ language, level, lesson, studentName, teacherName, missi
   ].join('\n');
 }
 
-function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone, studentName }) {
+function userTurn({ message, history, hintUsed, nextAction, missionsDone, studentName, correctionHint }) {
   const lines = [];
   if (history && history.length) {
     lines.push('Conversation so far:');
@@ -264,10 +265,6 @@ function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone
     lines.push('');
   }
   if (studentName) lines.push(`(Current student name: ${studentName}. If an earlier message used a different or wrong name, use "${studentName}" from now on.)`);
-  if (lesson && lesson.phrases && lesson.phrases.length) {
-    lines.push(`Lesson theme (background only — ignore it if the student's message is about something else): ${lesson.title || ''}${lesson.subtitle ? ` — ${lesson.subtitle}` : ''}`);
-    lines.push(`Today's suggested words: ${lesson.phrases.join(', ')}`);
-  }
   if (hintUsed) lines.push('(The student looked at the hint before answering.)');
   if (Array.isArray(missionsDone) && missionsDone.length) lines.push(`Missions already completed: ${missionsDone.join(', ')}`);
   if (nextAction) {
@@ -275,7 +272,11 @@ function userTurn({ message, history, hintUsed, lesson, nextAction, missionsDone
     lines.push('Give a very short warm reaction to the last answer, then ask ONE new, simple follow-up question about the student\'s last topic (today\'s theme only if it fits naturally). Do not mention this instruction.');
   } else {
     lines.push(`The student just said: "${message}"`);
-    lines.push('FIRST decide what this message is really doing: correcting you, asking a question, changing the subject, answering your question, or just chatting. Respond directly to THAT — never drag them back to the lesson theme.');
+    if (correctionHint) {
+      lines.push(`(This message looks like a correction from the student${correctionHint ? ` — new name: "${correctionHint}"` : ''}. Apologize naturally, accept it, and put it in "correctedStudentName". Do NOT return to the lesson question or any earlier topic you asked about — ask nothing, or ask a brand-new question about what the student wants.)`);
+    } else {
+      lines.push('FIRST decide what this message is really doing: correcting you, asking a question, changing the subject, answering your question, or just chatting. Respond directly to THAT — never drag them back to the lesson theme.');
+    }
   }
   lines.push('');
   lines.push(`Reply as the teacher${studentName ? ` (the student's name is ${studentName})` : ''}, in the required JSON format.`);
@@ -692,7 +693,12 @@ function normalizeResponse(parsed, ctx) {
   if (!correctedStudentName && ctx.message && ctx.message !== '(next question)') {
     correctedStudentName = normalizeCorrectedName(guessNameCorrection(ctx.message), lang);
   }
-  const koreanNote = cleanText(parsed && parsed.korean_note, 240);
+  if (correctedStudentName) missionHit = 0; // 이름 정정 발화로 미션을 인정하지 않음
+  let koreanNote = cleanText(parsed && parsed.korean_note, 240);
+  // 모델이 내부 지시/추론을 korean_note 에 흘리는 경우 화면에 보내지 않음
+  if (koreanNote && /(학생이|지시|프롬프트|호칭을 바꿉|질문하세요|instruction|prompt|you should|the assistant)/i.test(koreanNote)) {
+    koreanNote = '';
+  }
 
   return {
     reply: reply || pick(fb.reply),
@@ -1749,13 +1755,14 @@ app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
 
   const ctx = { language, level, lesson, studentName, teacherName, missionsDone, message };
   const system = systemPrompt(ctx);
-  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), lesson, nextAction, missionsDone, studentName });
+  const correctionHint = !nextAction && message !== '(next question)' ? guessNameCorrection(message) : '';
+  const user = userTurn({ message, history, hintUsed: Boolean(body.hintUsed), nextAction, missionsDone, studentName, correctionHint });
 
   const attempts = [];
   // reply·hint·paraphrase·korean_note 를 모두 한글로 담아야 해서 여유 있게 잡습니다(부족하면 JSON이 잘려 파싱 실패).
   // 실시간 대화: 1순위 Groq openai/gpt-oss-120b (실측 0.5~2초대 응답 · 맥락 이해 우수),
   //             2순위 Gemini(상위 Flash 우선, 과부하 모델은 쿨다운).
-  const chatOpts = { maxOutputTokens: 2048, maxTokens: 1600, thinkingLevel: 'low' };
+  const chatOpts = { maxOutputTokens: 2048, maxTokens: 1600, thinkingLevel: 'low', temperature: 0.65 };
   const geminiChatOpts = { ...chatOpts, timeoutMs: Math.min(UPSTREAM_TIMEOUT_MS, 8000) };
   let parsed = null;
   let source = '';
