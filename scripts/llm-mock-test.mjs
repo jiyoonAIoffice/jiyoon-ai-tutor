@@ -566,7 +566,7 @@ async function main() {
   mode = 'gemini-3.8-busy';
   const beforeF = geminiBodies.filter((b) => !b.isReport).length;
   const rf = await chat(body());
-  check('3.8-flash 과부하(503) → 3.6-flash로 폴백', rf.json.source === 'gemini:gemini-3.6-flash' && geminiBodies.filter((b) => !b.isReport).length === beforeF + 2, `${rf.json.source} / ${beforeF} → ${geminiBodies.filter((b) => !b.isReport).length}`);
+  check('3.8-flash 과부하(503) → 바로 쓸 수 있는 lite로 폴백', rf.json.source === 'gemini:gemini-3.5-flash-lite' && geminiBodies.filter((b) => !b.isReport).length === beforeF + 2, `${rf.json.source} / ${beforeF} → ${geminiBodies.filter((b) => !b.isReport).length}`);
   mode = 'groq-ok';
 
   console.log(`\n결과: ${passed} 통과 · ${failed} 실패`);
