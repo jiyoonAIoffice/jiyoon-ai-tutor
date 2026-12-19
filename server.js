@@ -1307,6 +1307,13 @@ function sttPromptFor({ target, studentName }) {
   return `English lesson with a Korean student. Student names: ${names}. The student may speak English, Korean, or mix both. Transcribe exactly what is said in its original language and script: English and Hangul. Do not translate.`;
 }
 
+/** 짧은 이름 전용 힌트 — 긴 지시문 프롬프트를 Whisper 가 반향할 때 대신 사용 */
+function sttNamePromptFor({ target, studentName }) {
+  const name = cleanText(studentName, 24);
+  const base = target === 'zh' ? '智允 (지윤), 彩英 (채영), 泰英 (태영)' : '지윤 (Jiyoon), 채영 (Chaeyoung), 태영 (Taeyoung)';
+  return name ? `${name}, ${base}` : base;
+}
+
 // Whisper 가 무음/잡음에서 자주 지어내는 문구 (환각). 정확히 이런 짧은 문구만 걸러냅니다.
 const HALLUCINATION_PATTERNS = [
   /^(thank you|thanks|thank you very much|thanks a lot|thank u|thank you so much)[\s.!?。！]*$/i,
@@ -1317,6 +1324,9 @@ const HALLUCINATION_PATTERNS = [
   /^subscribe (to )?(my|our|the)?\s*channel.*$/i,
   /^(mbc|kbs|sbs|jtbc|mbn|ytn|tvn|ebs)(\s*(news|뉴스|뉴스데스크))?[\s.!?。！]*$/i,
   /^(mbc 뉴스|mbc 뉴스데스크|kbs 뉴스|sbs 뉴스|jtbc 뉴스)[\s.!?。！]*$/i,
+  /^we have a link to the video[\s.!?。！]*$/i,
+  /^we'?ll see you (in|next) (the )?next video.*$/i,
+  /^(transcri(bed|ption)|subtitles?) by .*$/i,
   /^字幕.*$/,
   /^.*字幕(由|提供|制作|製作|志愿者|志愿者|by|amara).*$/i,
   /^amara\.org.*$/i,
@@ -1548,15 +1558,17 @@ async function handleStt(req, res) {
   let filteredReason = '';
 
   if (GROQ_API_KEY) {
-    // 1차: 자동 언어 + 프롬프트 힌트 → (프롬프트 반향·환각·언어 불일치) → 2차: 프롬프트 없이 자동 → 3차: 목표 언어 강제(프롬프트 없이)
-    // Whisper 는 한국어만 말할 때 프롬프트를 그대로 지어내는 경우가 있어, 그럴 땐 프롬프트를 빼고 다시 듣습니다.
+    // 1차: 자동 언어 + 프롬프트 힌트 → (프롬프트 반향·환각·언어 불일치) → 2차: 짧은 이름 프롬프트로 자동 → 3차: 프롬프트 없이 자동 → 4차: 목표 언어 강제
+    // Whisper 는 한국어만 말할 때 긴 프롬프트를 그대로 지어내는 경우가 있어, 그럴 땐 힌트를 줄이거나 빼고 다시 듣습니다.
     const firstLang = forceMode === 'target' ? target : forceMode === 'ko' ? 'ko' : '';
+    const namePrompt = sttNamePromptFor({ target, studentName });
     const steps = [];
     if (forceMode === 'target' || forceMode === 'ko') {
       steps.push({ language: firstLang, prompt: prompt, tag: 'forced-with-prompt' });
       steps.push({ language: firstLang, prompt: '', tag: 'forced-no-prompt' });
     } else {
       steps.push({ language: '', prompt: prompt, tag: 'auto-with-prompt' });
+      steps.push({ language: '', prompt: namePrompt, tag: 'auto-name-prompt' });
       steps.push({ language: '', prompt: '', tag: 'auto-no-prompt' });
       steps.push({ language: target, prompt: '', tag: 'target-no-prompt' });
     }

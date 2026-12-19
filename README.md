@@ -176,7 +176,7 @@ GET /api/tts?lang=zh&text=你好&slow=1
 
 - v2.1: `language` 를 강제하지 않고 **자동 감지**하며, `prompt` 에 수업 언어 + 한국어 혼용 가능성 + 학생 이름(지윤/채영/태영, Jiyoon/Chaeyoung/Taeyoung)을 힌트로 보냅니다.
 - Whisper 특유의 무음 환각(`Thank you.`, `Thanks for watching`, `MBC`, `字幕`, `시청해주셔서 감사합니다` 등)·타임스탬프(`00:01`)·**프롬프트 반향**(한국어만 말할 때 prompt 문장을 그대로 지어내는 현상)은 걸러냅니다.
-- 걸러지거나 자동 감지가 엉뚱한 언어로 가면: ② **프롬프트 없이 자동 재시도** → ③ 목표 언어 강제 → ④ **Gemini 오디오 전사**(`provider: "gemini-audio:<모델>"`, 빠른 lite 우선) 순으로 확인합니다.
+- 걸러지거나 자동 감지가 엉뚱한 언어로 가면: ② **짧은 이름 전용 프롬프트**로 자동 재시도 → ③ 프롬프트 없이 자동 → ④ 목표 언어 강제 → ⑤ **Gemini 오디오 전사**(`provider: "gemini-audio:<모델>"`, 빠른 lite 우선) 순으로 확인합니다.
 - 전사가 정말 없을 때는 `{ "ok": true, "text": "", "filtered": true }` 를 돌려 화면이 “잘 안 들렸어요. 다시 말해 주세요”를 안내하게 합니다.
 - 성공: `{ "ok": true, "text": "...", "provider": "groq-whisper", "language": "en" }` (환각으로 걸러지면 `text: ""`, `filtered: true`)
 - 모든 경로가 실패하면 200 `{ "ok": false, "fallback": true }` → 프론트가 브라우저 `SpeechRecognition` 으로 자동 폴백
