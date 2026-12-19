@@ -1340,7 +1340,7 @@ function isRepetitiveHallucination(text) {
   return false;
 }
 
-function detectHallucination(text, meta) {
+function detectHallucination(text, meta, prompt) {
   const raw = String(text || '').trim();
   const compact = raw.replace(/\s+/g, ' ').trim();
   if (!compact) return { hallucination: true, reason: 'empty' };
@@ -1348,10 +1348,32 @@ function detectHallucination(text, meta) {
   const noSpeech = meta && Number.isFinite(meta.noSpeechProb) ? meta.noSpeechProb : null;
   const avgLog = meta && Number.isFinite(meta.avgLogprob) ? meta.avgLogprob : null;
   if (HALLUCINATION_PATTERNS.some((re) => re.test(stripped))) return { hallucination: true, reason: 'stock_phrase' };
+  if (/^\d{1,2}:\d{2}(:\d{2})?([.,]\d+)?$/i.test(stripped)) return { hallucination: true, reason: 'timestamp' };
   if (isRepetitiveHallucination(stripped)) return { hallucination: true, reason: 'repetition' };
+  // Whisper 가 무음/한국어 발화에서 prompt 문장을 그대로 지어내는 경우(프롬프트 반향)
+  if (prompt && stripped.length > 12 && echoScore(stripped, prompt) >= 0.8) return { hallucination: true, reason: 'prompt_echo' };
   if (noSpeech != null && noSpeech >= 0.6 && stripped.length <= 40) return { hallucination: true, reason: 'no_speech' };
   if (avgLog != null && avgLog < -1.2 && stripped.length <= 20) return { hallucination: true, reason: 'low_confidence' };
   return { hallucination: false, reason: '' };
+}
+
+/** text 의 단어 중 prompt 단어와 겹치는 비율 (Whisper 프롬프트 반향 탐지) */
+function echoScore(text, prompt) {
+  const tok = (s) => (String(s || '').toLowerCase().match(/[a-z0-9가-힣\u3400-\u9fff']+/g) || []);
+  const p = new Set(tok(prompt));
+  const t = tok(text);
+  if (!t.length || !p.size) return 0;
+  return t.filter((w) => p.has(w)).length / t.length;
+}
+
+const WHISPER_LANG_MAP = {
+  english: 'en', korean: 'ko', chinese: 'zh', mandarin: 'zh', japanese: 'ja', spanish: 'es', french: 'fr',
+  german: 'de', italian: 'it', portuguese: 'pt', russian: 'ru', vietnamese: 'vi', thai: 'th', indonesian: 'id',
+  arabic: 'ar', hindi: 'hi', turkish: 'tr', dutch: 'nl', polish: 'pl', cantonese: 'yue',
+};
+function normWhisperLanguage(raw) {
+  const s = String(raw || '').toLowerCase().split(/[-_,\s]/)[0];
+  return WHISPER_LANG_MAP[s] || s;
 }
 
 async function groqTranscribeOnce(buf, mimeType, opts) {
@@ -1403,7 +1425,7 @@ async function transcribeGroq(buf, mimeType, opts) {
   }
   return {
     text: cleanText(data.text, 1200),
-    language: String(data.language || o.language || '').toLowerCase().split(/[-_]/)[0],
+    language: normWhisperLanguage(data.language || o.language || ''),
     noSpeechProb,
     avgLogprob,
   };
@@ -1526,37 +1548,44 @@ async function handleStt(req, res) {
   let filteredReason = '';
 
   if (GROQ_API_KEY) {
-    try {
-      const firstLang = forceMode === 'target' ? target : forceMode === 'ko' ? 'ko' : '';
-      let r = await transcribeGroq(buf, audioType, { language: firstLang, prompt });
-      let hyp = detectHallucination(r.text, r);
-      const langOk = !r.language || allowed.has(r.language);
-      // 자동 감지가 엉뚱한 언어로 갔거나(예: 한국어 → 일본어) 결과가 비었거나 환각이면 목표 언어로 한 번 더 시도
-      if ((!r.text || hyp.hallucination || !langOk) && forceMode !== 'target' && forceMode !== 'ko') {
-        try {
-          const forced = await transcribeGroq(buf, audioType, { language: target, prompt });
-          const fhyp = detectHallucination(forced.text, forced);
-          if (!fhyp.hallucination && forced.text) {
-            r = forced;
-            hyp = fhyp;
-          }
-        } catch (e2) {
-          errors.push(scrub(e2 && e2.message));
-        }
-      }
-      if (!hyp.hallucination && r.text) {
-        transcript = r.text;
-        provider = 'groq-whisper';
-        detectedLanguage = r.language || firstLang || target;
-      } else {
-        filteredReason = hyp.reason || 'empty';
-      }
-    } catch (err) {
-      errors.push(scrub(err && err.message));
+    // 1차: 자동 언어 + 프롬프트 힌트 → (프롬프트 반향·환각·언어 불일치) → 2차: 프롬프트 없이 자동 → 3차: 목표 언어 강제(프롬프트 없이)
+    // Whisper 는 한국어만 말할 때 프롬프트를 그대로 지어내는 경우가 있어, 그럴 땐 프롬프트를 빼고 다시 듣습니다.
+    const firstLang = forceMode === 'target' ? target : forceMode === 'ko' ? 'ko' : '';
+    const steps = [];
+    if (forceMode === 'target' || forceMode === 'ko') {
+      steps.push({ language: firstLang, prompt: prompt, tag: 'forced-with-prompt' });
+      steps.push({ language: firstLang, prompt: '', tag: 'forced-no-prompt' });
+    } else {
+      steps.push({ language: '', prompt: prompt, tag: 'auto-with-prompt' });
+      steps.push({ language: '', prompt: '', tag: 'auto-no-prompt' });
+      steps.push({ language: target, prompt: '', tag: 'target-no-prompt' });
     }
+    let lastBadReason = '';
+    for (const step of steps) {
+      try {
+        const r = await transcribeGroq(buf, audioType, { language: step.language, prompt: step.prompt });
+        const hyp = detectHallucination(r.text, r, step.prompt);
+        const langOk = !r.language || allowed.has(r.language);
+        if (!hyp.hallucination && r.text && langOk) {
+          transcript = r.text;
+          provider = 'groq-whisper';
+          detectedLanguage = r.language || step.language || target;
+          filteredReason = '';
+          lastBadReason = '';
+          break;
+        }
+        if (hyp.hallucination) lastBadReason = hyp.reason || 'hallucination';
+        else if (!langOk) lastBadReason = 'language_mismatch';
+      } catch (err) {
+        errors.push(scrub(err && err.message));
+        // 호출 자체가 실패(레이트 리밋 등)하면 더 시도하지 않고 Gemini 보조로 넘어갑니다.
+        break;
+      }
+    }
+    if (!transcript && lastBadReason) filteredReason = lastBadReason;
   }
 
-  // Groq 결과가 없거나, 환각으로 걸러졌을 때 Gemini 오디오 전사로 확인
+  // Groq 결과가 없거나, 환각·프롬프트 반향으로 걸러졌을 때 Gemini 오디오 전사로 확인
   if (!transcript && GEMINI_API_KEY) {
     try {
       const g = await transcribeGeminiAudio(buf, audioType, { target, studentName });
@@ -1565,6 +1594,7 @@ async function handleStt(req, res) {
         transcript = g.text;
         provider = `gemini-audio:${g.model}`;
         detectedLanguage = target;
+        filteredReason = '';
       } else if (!filteredReason) {
         filteredReason = ghyp.reason || 'empty';
       }

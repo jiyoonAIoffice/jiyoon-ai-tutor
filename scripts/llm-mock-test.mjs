@@ -201,20 +201,37 @@ globalThis.fetch = async (url, opts = {}) => {
       return jsonRes({ error: { message: 'mock stt failure' } }, 500);
     }
     const detected = entry.language || (/(中文|Mandarin Chinese)/.test(entry.prompt || '') ? 'zh' : 'en');
+    const fullName = detected === 'zh' ? 'chinese' : detected === 'ko' ? 'korean' : 'english';
     // 자동 감지가 엉뚱한 언어(일본어)로 간 상황
     if (sttMode === 'wronglang' && !entry.language) {
       return jsonRes({
         text: 'こんにちは',
-        language: 'ja',
+        language: 'japanese',
         segments: [{ avg_logprob: -0.3, no_speech_prob: 0.05 }],
+      });
+    }
+    // 한국어만 말할 때 Whisper 가 프롬프트를 그대로 지어내는 상황(프롬프트 반향)
+    if (sttMode === 'echo' && !entry.language && entry.prompt) {
+      return jsonRes({
+        text: 'English lesson with a Korean student. Do not translate. English lesson with a Korean student.',
+        language: 'english',
+        segments: [{ avg_logprob: -0.4, no_speech_prob: 0.1 }],
       });
     }
     // Whisper 환각(무음에서 “Thank you.”) 상황
     if (sttMode === 'hallucinate') {
       return jsonRes({
         text: 'Thank you.',
-        language: detected,
+        language: fullName,
         segments: [{ avg_logprob: -0.4, no_speech_prob: 0.2 }],
+      });
+    }
+    if (sttMode === 'echo') {
+      // 프롬프트 없이 다시 들으면 한국어를 바르게 받아 적음
+      return jsonRes({
+        text: '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.',
+        language: 'korean',
+        segments: [{ avg_logprob: -0.25, no_speech_prob: 0.03 }],
       });
     }
     const text = detected === 'zh'
@@ -224,7 +241,7 @@ globalThis.fetch = async (url, opts = {}) => {
         : 'Yesterday I played soccer with my friends.';
     return jsonRes({
       text,
-      language: detected,
+      language: fullName,
       segments: [{ avg_logprob: -0.25, no_speech_prob: 0.03 }],
     });
   }
@@ -469,6 +486,7 @@ async function main() {
   const s1 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
   check('200 + ok:true + provider groq-whisper', s1.status === 200 && s1.json.ok === true && s1.json.provider === 'groq-whisper', JSON.stringify(s1.json));
   check('전사 텍스트 반환', s1.json.text === 'Yesterday I played soccer with my friends.', s1.json.text);
+  check('v2.1: Whisper 전체 언어명(english)을 en 으로 정규화', s1.json.language === 'en', String(s1.json.language));
   const call1 = groqSttCalls[sttStart];
   check('Groq Whisper 엔드포인트로 전송', Boolean(call1 && call1.url === 'https://api.groq.com/openai/v1/audio/transcriptions'));
   check('model = whisper-large-v3-turbo', call1 && call1.model === 'whisper-large-v3-turbo', String(call1 && call1.model));
@@ -491,12 +509,23 @@ async function main() {
   const rawJson = await rawRes.json();
   check('raw audio 본문도 전사', rawRes.status === 200 && rawJson.ok === true && rawJson.provider === 'groq-whisper');
 
-  // 자동 감지가 엉뚱한 언어로 갔을 때 → 목표 언어 강제 재시도
+  // 자동 감지가 엉뚱한 언어로 갔을 때 → 2차 프롬프트 없이 자동, 3차 목표 언어 강제 재시도
   sttMode = 'wronglang';
   const wrongStart = groqSttCalls.length;
   const s4 = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
-  check('자동 감지가 ja → 목표 언어(en) 강제 재시도로 정상 전사', s4.json.ok === true && s4.json.text === 'Yesterday I played soccer with my friends.', JSON.stringify(s4.json));
-  check('1차 자동 감지엔 language 없음, 2차 재시도엔 language=en', groqSttCalls[wrongStart] && groqSttCalls[wrongStart].language === null && groqSttCalls[wrongStart + 1] && groqSttCalls[wrongStart + 1].language === 'en', JSON.stringify({ a: groqSttCalls[wrongStart] && groqSttCalls[wrongStart].language, b: groqSttCalls[wrongStart + 1] && groqSttCalls[wrongStart + 1].language }));
+  check('자동 감지가 japanese → 재시도로 정상 전사', s4.json.ok === true && s4.json.text === 'Yesterday I played soccer with my friends.', JSON.stringify(s4.json));
+  const w0 = groqSttCalls[wrongStart];
+  const w1 = groqSttCalls[wrongStart + 1];
+  const w2 = groqSttCalls[wrongStart + 2];
+  check('1차 자동+프롬프트 → 2차 프롬프트 없이 자동 → 3차 목표 언어(en) 강제', Boolean(w0 && w0.language === null && w0.prompt) && Boolean(w1 && w1.language === null && w1.prompt === null) && Boolean(w2 && w2.language === 'en' && w2.prompt === null), JSON.stringify({ a: w0 && [w0.language, Boolean(w0.prompt)], b: w1 && [w1.language, w1.prompt], c: w2 && [w2.language, w2.prompt] }));
+  sttMode = 'ok';
+
+  // Whisper 프롬프트 반향(한국어만 말할 때) → 프롬프트 없이 재시도해 정상 전사
+  sttMode = 'echo';
+  const echoStart = groqSttCalls.length;
+  const s4b = await stt({ audioBase64: audioB64, mimeType: 'audio/webm', language: 'en', studentName: '지윤' });
+  check('v2.1: Whisper 프롬프트 반향은 걸러내고 프롬프트 없이 재시도해 한국어 전사', s4b.json.ok === true && s4b.json.text === '내 이름이 틀렸어요. 지윤이 아니라 채영이에요.' && s4b.json.provider === 'groq-whisper', JSON.stringify(s4b.json));
+  check('2차 재시도에는 prompt 미전송', Boolean(groqSttCalls[echoStart + 1] && groqSttCalls[echoStart + 1].prompt === null), String(groqSttCalls[echoStart + 1] && groqSttCalls[echoStart + 1].prompt));
   sttMode = 'ok';
 
   // Whisper 환각(무음에서 "Thank you.") 필터

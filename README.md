@@ -103,7 +103,7 @@ GEMINI_API_KEY=발급받은키 npm start
 
 ```bash
 npm run smoke              # 서버·정적 파일·응답 형식·TTS MP3·STT/성적표 폴백·PIN 동작 (89개 확인)
-node scripts/llm-mock-test.mjs   # Groq 1순위·Gemini 폴백·프롬프트·이름 정정·paraphrase·mission_hit·/api/report·/api/stt(자동언어·환각필터·Gemini 보조)·진단 프로브 목업 (101개 확인)
+node scripts/llm-mock-test.mjs   # Groq 1순위·Gemini 폴백·프롬프트·이름 정정·paraphrase·mission_hit·/api/report·/api/stt(자동언어·환각/반향필터·Gemini 보조)·진단 프로브 목업 (104개 확인)
 ```
 
 `/api/health?probe=1` 을 열면 **실제 키가 살아 있는지**까지 확인합니다(키 값은 노출되지 않음).
@@ -175,9 +175,9 @@ GET /api/tts?lang=zh&text=你好&slow=1
 ```
 
 - v2.1: `language` 를 강제하지 않고 **자동 감지**하며, `prompt` 에 수업 언어 + 한국어 혼용 가능성 + 학생 이름(지윤/채영/태영, Jiyoon/Chaeyoung/Taeyoung)을 힌트로 보냅니다.
-- 자동 감지가 엉뚱한 언어(예: 한국어 → 일본어)로 가면 목표 언어로 한 번 더 시도합니다.
-- Whisper 특유의 무음 환각(`Thank you.`, `Thanks for watching`, `MBC`, `字幕`, `시청해주셔서 감사합니다` 등)은 걸러 **빈 텍스트**로 돌려보내 화면이 “잘 안 들렸어요. 다시 말해 주세요”를 안내하게 합니다.
-- Groq 실패/환각 시 **Gemini 오디오 전사**로 한 번 더 확인합니다(`provider: "gemini-audio:<모델>"`).
+- Whisper 특유의 무음 환각(`Thank you.`, `Thanks for watching`, `MBC`, `字幕`, `시청해주셔서 감사합니다` 등)·타임스탬프(`00:01`)·**프롬프트 반향**(한국어만 말할 때 prompt 문장을 그대로 지어내는 현상)은 걸러냅니다.
+- 걸러지거나 자동 감지가 엉뚱한 언어로 가면: ② **프롬프트 없이 자동 재시도** → ③ 목표 언어 강제 → ④ **Gemini 오디오 전사**(`provider: "gemini-audio:<모델>"`, 빠른 lite 우선) 순으로 확인합니다.
+- 전사가 정말 없을 때는 `{ "ok": true, "text": "", "filtered": true }` 를 돌려 화면이 “잘 안 들렸어요. 다시 말해 주세요”를 안내하게 합니다.
 - 성공: `{ "ok": true, "text": "...", "provider": "groq-whisper", "language": "en" }` (환각으로 걸러지면 `text: ""`, `filtered: true`)
 - 모든 경로가 실패하면 200 `{ "ok": false, "fallback": true }` → 프론트가 브라우저 `SpeechRecognition` 으로 자동 폴백
 - 최대 오디오 6MB, 빈 오디오 400, 초과 413
