@@ -128,7 +128,8 @@ async function main() {
 
   const health = await (await fetch(`${base}/api/health`)).json();
   check('health.ok === true', health.ok === true);
-  check('version === 2.1.0', health.version === '2.1.0', health.version);
+  check('version === 3.0.0', health.version === '3.0.0', health.version);
+  check('health.live 정보 노출(키 없음이면 configured=false · 무료 한도 20)', health.live && health.live.configured === false && health.live.model === 'gemini-live-1' && health.live.limit === 20 && health.live.used === 0 && Boolean(health.live.resetAt), JSON.stringify(health.live));
   check('health.tts 엔진 노출', Boolean(health.tts && health.tts.engine), JSON.stringify(health.tts));
   check('health.stt 정보 노출 (키 없음이면 configured=false)', health.stt && health.stt.model === 'whisper-large-v3-turbo' && health.stt.configured === false, JSON.stringify(health.stt));
   check('health.stt 자동언어·환각필터 표시', health.stt && health.stt.languageMode === 'auto' && health.stt.hallucinationFilter === true, JSON.stringify(health.stt));
@@ -161,6 +162,15 @@ async function main() {
   check('v2.1: correctedStudentName 세션 이름 갱신 + STT studentName 전송', appJs.includes('correctedStudentName') && appJs.includes('studentName: studentDisplayName()') && appJs.includes('sessionStudentName'));
   check('v2.1: 내가 한 말 말풍선 태그', appJs.includes('🎙 내가 한 말'));
   check('v2.1: 한국어 이름 로마자/한자 매핑', appJs.includes("'지윤': 'Jiyoon'") && appJs.includes("'채영': '彩英'"));
+  check('v3.0 index: 마이크 테스트·음량 미터·이름 수정·자유 대화·모드 배지·실시간 오디오 요소', ['micTestBtn', 'micTestModal', 'micTestDeviceName', 'micTestBar', 'micDeviceSelect', 'micStatus', 'micDbText', 'editNameModal', 'freeTalkChip', 'engineBadge', 'engineModeBtn', 'srLangBtn', 'liveAudio', 'liveLobbyNote'].every((id) => indexHtml.includes(`id="${id}"`)));
+  check('v3.0 P0: iOS audioSession 우회(auto→gUM→play-and-record→playback)', appJs.includes("navigator.audioSession") && appJs.includes("setAudioSessionType('play-and-record')") && appJs.includes("setAudioSessionType('playback')") && appJs.includes("setAudioSessionType('auto')"));
+  check('v3.0 P0: enumerateDevices·devicechange·track.onmute/onended', appJs.includes('enumerateDevices') && appJs.includes("addEventListener('devicechange'") && appJs.includes('track.onmute') && appJs.includes('track.onended'));
+  check('v3.0 P0: 적응형 VAD(max(0.010, noise×3)) + 자동 재시도', appJs.includes('VAD_MIN_THRESHOLD = 0.010') && appJs.includes('noise * 3') && appJs.includes('noSpeechRetries'));
+  check('v3.0 P0: 브라우저 음성인식 폴백 언어 선택·재시도', appJs.includes('currentSrLang') && appJs.includes('cycleSrLang') && appJs.includes('srErrCount'));
+  check('v3.0 P1: 이름 영구 저장 nameByProfile + 이름 수정 모달 + startClass에서 초기화 않음', appJs.includes('nameByProfile') && appJs.includes('openEditName') && appJs.includes('submitEditName') && !/state\.sessionStudentName = '';[\s\S]{0,400}state\.startedAt = Date\(\)/.test(appJs));
+  check('v3.0 P1: 자유 대화 상시 칩·로비 카드 자유 대화', appJs.includes('switchToFreeTalk') && appJs.includes('p-free-talk') && indexHtml.includes('freeTalkChip'));
+  check('v3.0 Live: /api/live/token · /api/live/webrtc · WebRTC RTCPeerConnection · 자동 폴백', appJs.includes('/api/live/token') && appJs.includes('/api/live/webrtc') && appJs.includes('RTCPeerConnection') && appJs.includes("createDataChannel('events')") && appJs.includes('liveFatal') && appJs.includes('startTurnBasedGreeting'));
+  check('v3.0 Live: 전사(start/delta/stop) → history → /api/report 연결', appJs.includes('output.transcript.start') && appJs.includes('output.transcript.stop') && appJs.includes('output.transcript.delta') && appJs.includes('interaction.status_update') && appJs.includes('interaction.complete'));
   check('app.js 가 /api/report · localStorage 성적표 저장 · 플래시카드 구현', appJs.includes('/api/report') && appJs.includes('store.reports') && appJs.includes('flashcard'));
   const curriculumJs = await (await fetch(`${base}/curriculum.js`)).text();
   check('curriculum.js 에 Learn/Practice/Apply 단계와 미션 3개 포함', curriculumJs.includes('steps') && curriculumJs.includes('missions') && curriculumJs.includes('Learn'));
@@ -403,6 +413,21 @@ async function main() {
 
   const spaRes = await fetch(`${base}/some/deep/link`);
   check('SPA 경로도 index.html 반환', spaRes.status === 200 && (await spaRes.text()).includes('micBtn'));
+
+  // v3.0 live API(키 없음) — 항상 폴백 가능한 응답
+  const liveTokenNoKey = await fetch(`${base}/api/live/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ language: 'en', level: 3, studentName: 'Jiyoon', teacherName: 'Teacher Mia' }),
+  });
+  const liveTokenNoKeyJson = await liveTokenNoKey.json().catch(() => ({}));
+  check('/api/live/token (키 없음) → 503 live_not_configured · fallback:true', liveTokenNoKey.status === 503 && liveTokenNoKeyJson.error === 'live_not_configured' && liveTokenNoKeyJson.fallback === true, `${liveTokenNoKey.status} ${JSON.stringify(liveTokenNoKeyJson)}`);
+  const liveStatus = await (await fetch(`${base}/api/live/status`)).json();
+  check('/api/live/status → available:false · limit 20 · remaining 20', liveStatus.ok === true && liveStatus.available === false && liveStatus.limit === 20 && liveStatus.remaining === 20, JSON.stringify(liveStatus));
+  const liveBadLang = await fetch(`${base}/api/live/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ language: 'fr' }) });
+  check('/api/live/token 잘못된 language → 400 bad_language', liveBadLang.status === 400 && (await liveBadLang.json()).error === 'bad_language');
+  const liveBadOffer = await fetch(`${base}/api/live/webrtc`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ interactionId: 'int_1', authToken: 'auth_tokens/zz', offerSdp: 'x' }) });
+  check('/api/live/webrtc 잘못된 인자 → 400', liveBadOffer.status === 400);
 
   await stopServer(server);
 

@@ -1847,3 +1847,154 @@ input { font: inherit; }
   .answer-btns .pill-btn { padding: 12px 4px; }
   .answer-btns .pill-orange { padding: 13px 4px; }
 }
+
+/* ---------- v3.0 실시간 전화영어 · 마이크 테스트 · 자유 대화 · 이름 수정 ---------- */
+.lobby-tools { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.lobby-tools .add-profile-btn { margin-top: 0; }
+.mic-test-btn,
+.engine-mode-btn {
+  width: 100%;
+  padding: 12px;
+  border-radius: 16px;
+  font-weight: 800;
+  font-size: 13.5px;
+  border: 1.5px solid #9ec8c2;
+  color: #285b64;
+  background: #f2fbfa;
+}
+.mic-test-btn:active, .engine-mode-btn:active { transform: scale(0.98); }
+.engine-mode-btn { border-style: solid; background: #eef8ff; border-color: #b7d8ee; color: #23607f; }
+.engine-mode-btn.is-off { background: #f4f4f2; border-color: #d5d7d2; color: #6f7876; }
+.live-lobby-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #2b6670;
+  background: #eaf7f2;
+  border: 1px solid #c8e8de;
+  border-radius: 12px;
+  padding: 8px 10px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.call-chips-row { display: flex; align-items: center; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #e8f6f4;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  white-space: nowrap;
+}
+.engine-badge[data-engine="live"] { background: #ffe27a; color: #5a3d00; border-color: #ffd24a; }
+.engine-badge[data-engine="connecting"] { background: #fff1b8; color: #5a3d00; border-color: #ffe08a; }
+.engine-badge[data-engine="turn"] { background: rgba(255, 255, 255, 0.2); color: #ffffff; }
+.free-talk-chip {
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #ff8f56;
+  color: #fff;
+  border: 1px solid #ff7a3d;
+  white-space: nowrap;
+  box-shadow: 0 8px 16px -12px rgba(255, 106, 69, 0.95);
+}
+.free-talk-chip:active { transform: scale(0.96); }
+
+.p-rename {
+  margin-left: auto;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #f0f6f5;
+  border: 1px solid #d9e8e6;
+  font-size: 13px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+}
+.p-rename:active { transform: scale(0.94); }
+.p-free-talk {
+  width: 100%;
+  padding: 8px 6px;
+  border-radius: 13px;
+  background: #fff1e8;
+  border: 1.5px solid #ffd3bb;
+  color: #b24e1e;
+  font-size: 12.5px;
+  font-weight: 800;
+  text-align: center;
+}
+.p-free-talk:active { transform: scale(0.97); }
+
+.mic-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 0 6px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  background: #f2f7f6;
+  border: 1px solid #dbe9e7;
+  font-size: 11px;
+  color: #44636a;
+  font-weight: 700;
+  cursor: pointer;
+}
+.mic-device-now { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mic-db-meter { flex: 1 1 40px; height: 7px; border-radius: 999px; background: #dcebe8; overflow: hidden; min-width: 34px; }
+.mic-db-meter i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #59c9a9, #ffb04a 75%, #ff6a45); transition: width 0.08s linear; }
+.mic-db-text { flex: 0 0 auto; font-variant-numeric: tabular-nums; color: #5d7c83; min-width: 58px; text-align: right; }
+
+.sr-lang-btn {
+  font-size: 11px;
+  color: #2f7383;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #eef5f6;
+  margin-left: 2px;
+}
+.sr-lang-btn.is-ko { background: #ffe9d6; color: #a8501c; }
+
+.mic-select-label { display: block; font-size: 12px; font-weight: 800; color: #3a5c64; margin: 4px 0 10px; }
+.mic-select-label select {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  padding: 10px 10px;
+  border-radius: 12px;
+  border: 1.5px solid #cfe1de;
+  background: #f8fcfb;
+  font-size: 13.5px;
+  color: #1f3d44;
+  font-weight: 700;
+}
+.mic-test-status {
+  background: #f6fbfa;
+  border: 1.5px solid #d6e9e5;
+  border-radius: 14px;
+  padding: 10px 11px;
+}
+.mic-test-name { font-size: 12.5px; color: #3f6068; margin-bottom: 8px; line-height: 1.4; }
+.mic-test-name strong { color: #12444e; font-size: 13.5px; }
+.mic-meter { height: 14px; border-radius: 999px; background: #dfeeeb; overflow: hidden; margin-bottom: 7px; }
+.mic-meter i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #59c9a9, #ffb04a 70%, #ff6a45); transition: width 0.07s linear; }
+.mic-test-row { display: flex; flex-direction: column; gap: 2px; font-size: 11.5px; color: #56767d; font-weight: 700; }
+#micTestDb { font-variant-numeric: tabular-nums; color: #2d5b64; }
+.mic-test-tip { font-size: 11.5px !important; color: #7a6a3a !important; background: #fff8e8; border: 1px solid #ffe7b0; border-radius: 11px; padding: 7px 9px; margin: 10px 0 0 !important; line-height: 1.45 !important; }
+.mic-test-card .modal-btns { flex-wrap: wrap; }
+.mic-test-card .modal-btns .btn-ghost { flex: 1 1 30%; }
+
+/* 실시간 전화영어 중에는 턴제용 큰 버튼 없이 텍스트 입력·힌트만 남김 */
+.classroom.is-live .answer-btns { display: none; }
+.classroom.is-live .answer-hint > span { display: none; }
+.classroom.is-live .live-caption { border-color: #ffe08a; background: #fffaf0; }
+.classroom.is-live .share-tag { background: #ffe27a; color: #5a3d00; }

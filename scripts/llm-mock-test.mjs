@@ -371,7 +371,7 @@ async function main() {
   if (!up) process.exit(1);
 
   const health = await (await realFetch(`${base}/api/health`)).json();
-  check('health.version === 2.1.0', health.version === '2.1.0', health.version);
+  check('health.version === 2.1.0', health.version === '3.0.0', health.version);
   check('health.gemini.model === gemini-3.8-flash (폴백 상위 Flash 우선)', health.gemini && health.gemini.model === 'gemini-3.8-flash', JSON.stringify(health.gemini));
   check('health.stt.configured === true (GROQ 키 있음)', health.stt && health.stt.configured === true);
   check('health 응답에 키 값이 없음', !JSON.stringify(health).includes('test-gemini-key') && !JSON.stringify(health).includes('test-groq-key'));

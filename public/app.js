@@ -1,12 +1,10 @@
 /* ============================================================
-   지윤 AI 화상 튜터 — 화면 동작 (v2.1.0)
-   - 실시간 화상수업 UI + MP3 선생님 목소리(/api/tts)
-   - 손 안 대는 자동 대화(Hands-free): TTS가 끝나면 마이크 자동 시작
-     → MediaRecorder + Web Audio VAD(1.8초 무음 감지) → /api/stt(Groq Whisper 자동언어)
-     → 실패/미지원 시 브라우저 SpeechRecognition 자동 폴백
-   - 실시간 교정 노트(원어민 표현 + 이유 + 🔊) / 오늘의 교재(Learn→Practice→Apply + 미션 3개)
-   - 이름 정정(correctedStudentName) 시 수업 세션 이름 즉시 갱신 · 수업 후 AI 성적표
-   - 수업 종료 시 /api/report → 4영역 AI 성적표 + 복습 플래시카드, localStorage 저장(지난 성적표)
+   지윤 AI 화상 튜터 — 화면 동작 (v3.0.0)
+   - v3.0: ⚡ Gemini Live 1 WebRTC 실시간 전화영어(무료 20회/일) + 자동 턴제 폴백
+   - 마이크 P0: iOS audioSession 우회, 장치 선택·실제 track.label·dBFS 미터, 마이크 테스트 모달
+     적응형 VAD(max(0.010, noise×3)), track.onmute/devicechange 재획득, SR 폴백 언어 선택
+   - P1: 자유 대화 상시 칩, 프로필 이름 수정 + correctedStudentName 영구 저장(nameByProfile)
+   - 기존 턴제 모드: MediaRecorder + VAD → /api/stt → /api/chat → /api/tts, 수업 후 /api/report 성적표
    ============================================================ */
 (function () {
   'use strict';
@@ -18,8 +16,14 @@
   const VAD_SILENCE_MS = 1800;
   const VAD_NO_SPEECH_MS = 11000;
   const VAD_MAX_MS = 30000;
-  const VAD_SPEECH_RMS = 0.035;
+  const VAD_MIN_THRESHOLD = 0.010; // 하한 약 -40dBFS
+  const VAD_NOISE_CALIB_MS = 500;  // 첫 0.5초 주변 소음 실측 후 적응형 임계값
   const SR_AUTO_SEND_MS = 1700;
+  const SR_LANGS = [
+    { id: 'en-US', label: 'English' },
+    { id: 'ko-KR', label: '한국어' },
+    { id: 'zh-CN', label: '中文' },
+  ];
 
   // iOS/Safari 오디오 잠금 해제용 짧은 무음 WAV (0.025초)
   const SILENT_WAV = 'data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YZABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
@@ -94,8 +98,49 @@
     reportCtx: null,
     sampleAudio: null,
     sampleToken: 0,
-    // v2.1: 수업 중 학생이 이름을 정정하면 이 세션에서만 새 이름으로 부릅니다
+    // v2.1: 수업 중 학생이 이름을 정정하면 그 이름으로 부르고 store.settings.nameByProfile 에 영구 저장합니다
     sessionStudentName: '',
+    // v3.0: 마이크 장치·레벨 · 적응형 VAD · 폴백 음성인식 언어 · 실시간 전화영어 선호
+    audioInputs: [],
+    micLabel: '',
+    micDeviceId: '',
+    micDeviceLabel: '',
+    micLost: false,
+    micDbfs: -80,
+    vadCalibDone: false,
+    vadNoise: 0,
+    vadThreshold: 0,
+    noSpeechRetries: 0,
+    srLang: '',
+    preferLive: true,
+    liveAvailable: null,
+    liveRemaining: null,
+    liveLimit: null,
+    prewarmPromise: null,
+  };
+
+  // v3.0 Gemini Live 1(WebRTC) 상태
+  const live = {
+    active: false,
+    connecting: false,
+    reconnecting: false,
+    finalizing: false,
+    pc: null,
+    dc: null,
+    dcOpen: false,
+    stream: null,
+    audioEl: null,
+    interactionId: '',
+    authToken: '',
+    model: '',
+    lastError: '',
+    transcripts: new Map(),
+    pendingSend: [],
+    levelCtx: null,
+    levelAnalyser: null,
+    levelData: null,
+    levelTimer: null,
+    gotEvent: false,
   };
 
   /* ---------------------------------------------------------- 저장소 */
@@ -117,9 +162,20 @@
   store.settings = store.settings || {};
   store.settings.lessonByProfile = store.settings.lessonByProfile || {};
   store.settings.levelByProfile = store.settings.levelByProfile || {};
+  store.settings.nameByProfile = store.settings.nameByProfile || {};
   store.settings.customProfiles = Array.isArray(store.settings.customProfiles) ? store.settings.customProfiles : [];
   store.progress = store.progress || {};
   store.reports = Array.isArray(store.reports) ? store.reports : [];
+  state.micDeviceId = store.settings.micDeviceId || '';
+  state.micDeviceLabel = store.settings.micDeviceLabel || '';
+  state.srLang = store.settings.srLang || '';
+  state.preferLive = store.settings.preferLive !== false;
+
+  function saveMicPref() {
+    store.settings.micDeviceId = state.micDeviceId || '';
+    store.settings.micDeviceLabel = state.micDeviceLabel || '';
+    saveStore(store);
+  }
 
   function saveSettings() {
     store.settings.language = state.language;
@@ -140,6 +196,12 @@
   }
   function currentProfile() {
     return profileById(state.profileId);
+  }
+  /** 프로필 표시 이름 — 사용자가 바꿨거나 대화 중 정정해 영구 저장한 이름 우선 */
+  function profileDisplayName(p) {
+    if (!p) return '';
+    const saved = store.settings.nameByProfile && store.settings.nameByProfile[p.id];
+    return String(saved || p.name || '').trim();
   }
   function profileLevel(profile) {
     const saved = store.settings.levelByProfile[profile.id];
@@ -282,7 +344,7 @@
   }
   /** 이번 수업 세션에서 부를 이름 (이름 정정이 있으면 그 이름 우선) */
   function studentDisplayName() {
-    return state.sessionStudentName || currentProfile().name;
+    return state.sessionStudentName || profileDisplayName(currentProfile());
   }
   function studentNameForClass() {
     return nameForLang(studentDisplayName(), state.language);
@@ -357,6 +419,37 @@
       const c = $('pastReportsCount');
       if (c) c.textContent = count ? `${count}개` : '';
     }
+    renderLiveLobbyNote();
+  }
+
+  function renderLiveLobbyNote() {
+    const noteEl = $('liveLobbyNote');
+    const btn = $('engineModeBtn');
+    if (btn) {
+      btn.textContent = state.preferLive ? '⚡ 실시간 전화영어(Gemini Live) ON' : '🎙 일반 턴제 모드만 사용';
+      btn.classList.toggle('is-off', !state.preferLive);
+      btn.setAttribute('aria-pressed', String(state.preferLive));
+    }
+    if (!noteEl) return;
+    if (!state.preferLive) {
+      noteEl.hidden = false;
+      noteEl.textContent = '🎙 지금은 일반 턴제 모드로 수업해요. ⚡ 버튼을 누르면 실시간 전화영어를 다시 씁니다.';
+      return;
+    }
+    if (!state.liveAvailable) {
+      noteEl.hidden = false;
+      noteEl.textContent = '🎙 실시간 전화영어를 지금 쓸 수 없어 일반 턴제 모드로 수업합니다.';
+      return;
+    }
+    noteEl.hidden = false;
+    const rem = state.liveRemaining;
+    const lim = state.liveLimit;
+    noteEl.textContent = rem != null && lim != null
+      ? `⚡ 오늘 무료 실시간 전화영어 ${rem}/${lim}회 남았어요 (매일 오후 4시쯤 채워져요)`
+      : '⚡ 실시간 전화영어(Gemini Live)를 먼저 시도해요';
+    if (state.liveAvailable === null) {
+      noteEl.textContent = '⚡ 실시간 전화영어(Gemini Live)를 먼저 시도하고, 안 되면 일반 턴제 모드로 이어가요';
+    }
   }
 
   function buildProfileCard(p) {
@@ -364,7 +457,8 @@
     const t = teacherFor(p, lang);
     const lesson = nextLessonFor(p, lang);
     const stars = totalStars(p.id, lang);
-    const initial = (p.name || '?').trim().charAt(0);
+    const displayName = profileDisplayName(p);
+    const initial = (displayName || '?').trim().charAt(0);
 
     const card = document.createElement('article');
     card.className = 'profile-card';
@@ -383,18 +477,30 @@
     body.innerHTML = `
       <div class="profile-name-row">
         <span class="p-avatar" style="background:${escapeHtml(p.color || '#3fb8a0')}">${escapeHtml(initial)}</span>
-        <span class="profile-name">${escapeHtml(p.name)}</span>
+        <span class="profile-name">${escapeHtml(displayName)}</span>
+        <button class="p-rename" type="button" aria-label="${escapeHtml(displayName)} 이름 바꾸기" title="이름 바꾸기">✏️</button>
       </div>
-      <button class="p-next" type="button" aria-label="${escapeHtml(p.name)} 수업 고르기">
+      <button class="p-next" type="button" aria-label="${escapeHtml(displayName)} 수업 고르기">
         <small>다음 수업</small>
         <span class="p-next-title">${escapeHtml(lessonTitle(lang, lesson))}</span>
         <span class="p-edit">바꾸기</span>
       </button>
+      <button class="p-free-talk" type="button" title="수업 주제 없이 자유롭게 이야기하기">💬 자유 대화로 바로 시작</button>
       <button class="p-start" type="button">▶ 수업 시작</button>`;
 
+    body.querySelector('.p-rename').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openEditName(p.id);
+    });
     body.querySelector('.p-next').addEventListener('click', (ev) => {
       ev.stopPropagation();
       openLessonSheet(p.id);
+    });
+    body.querySelector('.p-free-talk').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      store.settings.lessonByProfile[`${p.id}:${lang}`] = 'free';
+      saveStore(store);
+      beginClassFor(p.id);
     });
     body.querySelector('.p-start').addEventListener('click', () => beginClassFor(p.id));
 
@@ -421,7 +527,7 @@
   function renderSheet() {
     const p = profileById(state.sheetProfileId || state.profileId);
     const lang = state.language;
-    $('sheetTitle').textContent = `${p.name} · 수업 고르기`;
+    $('sheetTitle').textContent = `${profileDisplayName(p)} · 수업 고르기`;
 
     const lvRow = $('sheetLevelRow');
     lvRow.innerHTML = '';
@@ -472,6 +578,40 @@
       closeLessonSheet();
       renderLobby();
     };
+  }
+
+  /* ---------------------------------------------------------- 이름 바꾸기(기본 프로필 포함) */
+  let editingProfileId = null;
+  function openEditName(profileId) {
+    const p = profileById(profileId);
+    if (!p) return;
+    editingProfileId = p.id;
+    $('editNameInput').value = profileDisplayName(p);
+    $('editNameError').hidden = true;
+    $('editNameModal').hidden = false;
+    setTimeout(() => $('editNameInput').focus(), 120);
+  }
+  function closeEditName() {
+    editingProfileId = null;
+    $('editNameModal').hidden = true;
+  }
+  function submitEditName() {
+    const p = profileById(editingProfileId || state.profileId);
+    const name = $('editNameInput').value.trim().slice(0, 16);
+    const err = $('editNameError');
+    if (!p) { closeEditName(); return; }
+    if (!name) {
+      err.textContent = '이름을 입력해 주세요.';
+      err.hidden = false;
+      return;
+    }
+    store.settings.nameByProfile[p.id] = name;
+    if (p.custom) p.name = name;
+    saveStore(store);
+    if (state.profileId === p.id) state.sessionStudentName = '';
+    closeEditName();
+    renderLobby();
+    toast(`이름을 '${name}'(으)로 바꿨어요. 선생님이 그렇게 불러 드려요.`, 2600);
   }
 
   /* ---------------------------------------------------------- 프로필 추가 */
@@ -535,6 +675,21 @@
 
   function primeAudio() {
     primeAudioContext();
+    // 실시간 전화영어 오디오 요소도 제스처 안에서 한 번 잠금 해제
+    try {
+      const liveEl = $('liveAudio');
+      if (liveEl && !state.liveAudioUnlocked) {
+        liveEl.src = SILENT_WAV;
+        const lp = liveEl.play();
+        if (lp && lp.catch) lp.catch(() => {});
+        state.liveAudioUnlocked = true;
+        setTimeout(() => {
+          if (liveEl.src === SILENT_WAV && !live.active) {
+            try { liveEl.pause(); } catch (e) { /* 무시 */ }
+          }
+        }, 250);
+      }
+    } catch (e) { /* 무시 */ }
     const audio = $('ttsAudio');
     if (!audio || state.audioUnlocked) return;
     try {
@@ -762,6 +917,8 @@
     const o = opts || {};
     const clean = String(text || '').trim();
     stopSpeaking();
+    // v3.0: TTS 재생 전 마이크 트랙을 놓고 'playback' 세션으로 (iOS A2DP 고음질·헤드폰 라우팅)
+    if (!live.active && !live.connecting) pauseMicForPlayback();
     const token = state.speakToken;
     state.speaking = true;
     updateTeacherState();
@@ -888,16 +1045,78 @@
     return '';
   }
 
-  async function ensureMicStream() {
-    if (state.micStream && state.micStream.active) return state.micStream;
+  /* ---------------------------------------------------------- 마이크 (v3.0 P0: iOS 오디오 세션·장치 선택·dBFS 미터) */
+  /** iOS Safari(WebKit 282939) 우회: "auto" → getUserMedia → "play-and-record" */
+  function setAudioSessionType(type) {
+    try {
+      if (navigator.audioSession && 'type' in navigator.audioSession) {
+        navigator.audioSession.type = type;
+      }
+    } catch (e) { /* 미지원 브라우저 */ }
+  }
+
+  function micConstraintsFor(deviceId) {
+    const audio = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    };
+    if (deviceId) audio.deviceId = { exact: deviceId };
+    return { audio };
+  }
+
+  async function openMicStream(opts) {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('no_media_devices');
-    state.micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
+    const o = opts || {};
+    const deviceId = o.deviceId != null ? o.deviceId : (state.micDeviceId || '');
+    setAudioSessionType('auto');
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(micConstraintsFor(deviceId));
+    } catch (err) {
+      if (deviceId && err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+        state.micDeviceId = '';
+        saveMicPref();
+        stream = await navigator.mediaDevices.getUserMedia(micConstraintsFor(''));
+      } else {
+        throw err;
+      }
+    }
+    setAudioSessionType('play-and-record');
+    const track = stream.getAudioTracks()[0];
+    if (track) {
+      state.micLabel = track.label || state.micLabel || '기본 마이크';
+      state.micLost = false;
+      try {
+        const settings = track.getSettings ? track.getSettings() : {};
+        if (settings && settings.deviceId) state.micDeviceLabel = state.micLabel;
+      } catch (e) { /* 무시 */ }
+      track.onmute = () => { state.micLost = true; updateMicStatus(); };
+      track.onunmute = () => { state.micLost = false; updateMicStatus(); };
+      track.onended = () => {
+        state.micLost = true;
+        updateMicStatus();
+        if (live.active || live.connecting) liveHandleMicTrackEnded();
+      };
+    }
+    updateMicStatus();
+    return stream;
+  }
+
+  async function ensureMicStream() {
+    if (state.micStream && state.micStream.active && !state.micLost) return state.micStream;
+    if (state.micStream) {
+      try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+      state.micStream = null;
+    }
+    state.micStream = await openMicStream();
     return state.micStream;
   }
 
-  function releaseMic() {
+  /** 한 턴(녹음)이 끝나면 마이크를 놓아 A2DP 고음질 출력으로 돌아갑니다 */
+  function releaseMicTurn() {
+    if (live.active || live.connecting) return;
     cleanupVad();
     if (state.micStream) {
       try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
@@ -909,7 +1128,213 @@
       try { state.audioCtx.close(); } catch (e) { /* 무시 */ }
     }
     state.audioCtx = null;
+    state.micDbfs = -80;
     state.micLevel = 0;
+    setAudioSessionType('playback');
+    setTimeout(() => {
+      if (!state.recording && !state.micStream && !live.active && !live.connecting) setAudioSessionType('auto');
+    }, 350);
+    updateMicStatus();
+  }
+
+  /** 선생님 TTS 재생 직전: 마이크 트랙을 정리하고 출력 세션(playback)으로 */
+  function pauseMicForPlayback() {
+    if (live.active || live.connecting) return;
+    cleanupVad();
+    if (state.micStream) {
+      try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+      state.micStream = null;
+    }
+    if (state.audioCtx) {
+      try { state.audioCtx.close(); } catch (e) { /* 무시 */ }
+      state.audioCtx = null;
+    }
+    state.analyser = null;
+    state.vadData = null;
+    state.micDbfs = -80;
+    state.micLevel = 0;
+    setAudioSessionType('playback');
+    setTimeout(() => {
+      if (!state.recording && !live.active && !live.connecting) setAudioSessionType('auto');
+    }, 500);
+    updateMicStatus();
+  }
+
+  function releaseMic() {
+    cleanupVad();
+    if (live.active || live.connecting) liveStopSession({ skipComplete: true });
+    if (state.micStream) {
+      try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+    }
+    state.micStream = null;
+    state.analyser = null;
+    state.vadData = null;
+    if (state.audioCtx) {
+      try { state.audioCtx.close(); } catch (e) { /* 무시 */ }
+    }
+    state.audioCtx = null;
+    state.micLevel = 0;
+    state.micDbfs = -80;
+    setAudioSessionType('playback');
+    setTimeout(() => setAudioSessionType('auto'), 400);
+    updateMicStatus();
+  }
+
+  function updateMicStatus() {
+    const box = $('micStatus');
+    if (!box) return;
+    box.hidden = !state.inClass;
+    const labelEl = $('micDeviceNow');
+    if (labelEl) labelEl.textContent = `🎙 ${state.micLabel || '마이크 준비됨'}`;
+    const db = typeof state.micDbfs === 'number' ? state.micDbfs : -80;
+    const bar = $('micDbBar');
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, ((db + 60) / 60) * 100))}%`;
+    const text = $('micDbText');
+    if (text) text.textContent = db <= -79 ? '-∞ dBFS' : `${Math.round(db)} dBFS`;
+  }
+
+  /** 사용자 제스처(수업 시작 탭) 안에서 마이크를 한 번 열어 iOS가 헤드폰 마이크로 라우팅하게 함 */
+  function primeMicInGesture() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    if (state.micStream && state.micStream.active) return;
+    setAudioSessionType('auto');
+    state.prewarmPromise = openMicStream().then((stream) => {
+      if (!state.micStream) state.micStream = stream;
+      else if (state.micStream !== stream) stream.getTracks().forEach((t) => t.stop());
+      return stream;
+    }).catch(() => null);
+  }
+
+  async function refreshMicDevices() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    let devices = [];
+    try {
+      devices = await navigator.mediaDevices.enumerateDevices();
+    } catch (e) {
+      return;
+    }
+    const inputs = devices.filter((d) => d.kind === 'audioinput');
+    state.audioInputs = inputs;
+    const sel = $('micDeviceSelect');
+    if (!sel) return;
+    sel.innerHTML = '<option value="">자동 (기기에 연결된 기본 마이크)</option>';
+    inputs.forEach((d, i) => {
+      const opt = document.createElement('option');
+      opt.value = d.deviceId || '';
+      opt.textContent = d.label || `마이크 ${i + 1}`;
+      sel.appendChild(opt);
+    });
+    const wanted = state.micDeviceId || '';
+    if (wanted && inputs.some((d) => d.deviceId === wanted)) sel.value = wanted;
+    else if (state.micDeviceLabel) {
+      const byLabel = inputs.find((d) => d.label === state.micDeviceLabel);
+      if (byLabel) { sel.value = byLabel.deviceId; state.micDeviceId = byLabel.deviceId; }
+    }
+  }
+
+  /* ---------------------------------------------------------- 마이크 테스트 모달 */
+  const micTest = { stream: null, ctx: null, analyser: null, data: null, raf: 0, running: false };
+  async function openMicTest() {
+    $('micTestModal').hidden = false;
+    $('micTestStop').hidden = true;
+    $('micTestStart').textContent = '테스트 시작';
+    $('micTestDeviceName').textContent = '아직 테스트 전';
+    $('micTestDb').textContent = '음량 -∞ dBFS';
+    $('micTestHint').textContent = '‘테스트 시작’을 누르고 “안녕하세요”라고 말해 보세요.';
+    $('micTestBar').style.width = '0%';
+    await refreshMicDevices();
+  }
+  function stopMicTest(silent) {
+    micTest.running = false;
+    if (micTest.raf) cancelAnimationFrame(micTest.raf);
+    micTest.raf = 0;
+    if (micTest.stream) {
+      try { micTest.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+    }
+    micTest.stream = null;
+    if (micTest.ctx) {
+      try { micTest.ctx.close(); } catch (e) { /* 무시 */ }
+    }
+    micTest.ctx = null;
+    micTest.analyser = null;
+    micTest.data = null;
+    if (!silent) {
+      setAudioSessionType('playback');
+      setTimeout(() => setAudioSessionType('auto'), 350);
+      $('micTestStop').hidden = true;
+      $('micTestStart').textContent = '다시 테스트';
+      const bar = $('micTestBar'); if (bar) bar.style.width = '0%';
+      const db = $('micTestDb'); if (db) db.textContent = '음량 -∞ dBFS';
+    }
+  }
+  function closeMicTest() {
+    stopMicTest(false);
+    $('micTestModal').hidden = true;
+  }
+  async function startMicTest() {
+    stopMicTest(true);
+    const sel = $('micDeviceSelect');
+    state.micDeviceId = sel ? (sel.value || '') : '';
+    saveMicPref();
+    const nameEl = $('micTestDeviceName');
+    const hint = $('micTestHint');
+    if (hint) hint.textContent = '마이크를 켜는 중…';
+    try {
+      const stream = await openMicStream({ deviceId: state.micDeviceId });
+      micTest.stream = stream;
+      const track = stream.getAudioTracks()[0];
+      const label = (track && track.label) || '알 수 없는 마이크';
+      state.micLabel = label;
+      if (nameEl) nameEl.textContent = label;
+      if (hint) hint.textContent = '이제 “안녕하세요”라고 말해 보세요.';
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) throw new Error('no_audio_ctx');
+      micTest.ctx = new AC();
+      if (micTest.ctx.state === 'suspended') { try { await micTest.ctx.resume(); } catch (e) { /* 무시 */ } }
+      const src = micTest.ctx.createMediaStreamSource(stream);
+      const analyser = micTest.ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.5;
+      src.connect(analyser);
+      micTest.analyser = analyser;
+      micTest.data = new Uint8Array(analyser.fftSize);
+      micTest.running = true;
+      $('micTestStop').hidden = false;
+      $('micTestStart').textContent = '다시 테스트';
+      const tick = () => {
+        if (!micTest.running || !micTest.analyser) return;
+        let sum = 0;
+        try {
+          micTest.analyser.getByteTimeDomainData(micTest.data);
+          for (let i = 0; i < micTest.data.length; i += 1) {
+            const v = (micTest.data[i] - 128) / 128;
+            sum += v * v;
+          }
+        } catch (e) { /* 무시 */ }
+        const rms = Math.sqrt(sum / (micTest.data ? micTest.data.length : 1));
+        const dbfs = rms > 0 ? Math.max(-80, Math.min(0, 20 * Math.log10(rms))) : -80;
+        const bar = $('micTestBar');
+        if (bar) bar.style.width = `${Math.max(0, Math.min(100, ((dbfs + 60) / 60) * 100))}%`;
+        const dbEl = $('micTestDb');
+        if (dbEl) dbEl.textContent = dbfs <= -79 ? '음량 -∞ dBFS' : `음량 ${Math.round(dbfs)} dBFS`;
+        const h = $('micTestHint');
+        if (h && micTest.running) {
+          if (dbfs > -40) h.textContent = '말소리가 잘 잡혀요! ✅ 이 마이크로 수업하면 돼요.';
+          else if (dbfs > -55) h.textContent = '작게 들려요. 조금 더 가까이서 말해 보세요.';
+        }
+        micTest.raf = requestAnimationFrame(tick);
+      };
+      tick();
+      refreshMicDevices();
+    } catch (err) {
+      const msg = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')
+        ? '마이크 권한이 꺼져 있어요. 브라우저 주소창의 자물쇠에서 마이크를 허용해 주세요.'
+        : err && err.name === 'NotFoundError'
+          ? '마이크를 찾지 못했어요. 헤드폰이나 기기 마이크를 확인해 주세요.'
+          : '마이크를 켜지 못했어요. 잠시 뒤 다시 시도해 주세요.';
+      if (hint) hint.textContent = msg;
+      if (nameEl) nameEl.textContent = '연결 안 됨';
+    }
   }
 
   function cleanupVad() {
@@ -937,6 +1362,11 @@
     }
     cleanupVad();
     const startedAt = performance.now();
+    const calibSamples = [];
+    let calibDone = false;
+    let threshold = Math.max(VAD_MIN_THRESHOLD, state.vadThreshold || 0.02);
+    let speechFrames = 0;
+    state.vadCalibDone = false;
     state.vadTimer = setInterval(() => {
       if (!state.recording) {
         cleanupVad();
@@ -956,9 +1386,30 @@
           level = 0;
         }
       }
+      const dbfs = level > 0 ? Math.max(-80, Math.min(0, 20 * Math.log10(level))) : -80;
+      state.micDbfs = dbfs;
       state.micLevel = Math.min(1, level * 4.5);
+      updateMicStatus();
       const now = performance.now();
-      if (level > VAD_SPEECH_RMS) {
+
+      // 첫 0.5초 주변 소음 실측 → 임계값 = max(0.010, noise × 3)
+      if (!calibDone && now - startedAt < VAD_NOISE_CALIB_MS) {
+        calibSamples.push(level);
+        if (level > 0.08) speechFrames += 1; // 바로 말을 시작한 경우
+      } else if (!calibDone) {
+        calibDone = true;
+        state.vadCalibDone = true;
+        const sorted = calibSamples.slice().sort((a, b) => a - b);
+        const noise = sorted.length ? sorted[Math.floor(sorted.length * 0.3)] : 0.004;
+        state.vadNoise = noise;
+        threshold = Math.min(0.08, Math.max(VAD_MIN_THRESHOLD, noise * 3));
+        state.vadThreshold = threshold;
+      }
+
+      if (level > threshold) speechFrames += 1;
+      else speechFrames = 0;
+      const speakingNow = speechFrames >= 2;
+      if (speakingNow) {
         state.vadSpoke = true;
         state.vadSilenceStart = 0;
       } else if (state.vadSpoke) {
@@ -968,12 +1419,23 @@
           return;
         }
       } else if (now - startedAt > VAD_NO_SPEECH_MS) {
+        // 무음이면 자동으로 한 번 더 시도합니다.
         cancelRecording();
         state.listening = false;
         renderMic();
         updateCaption();
         updateTeacherState();
-        note('잘 안 들렸어요. 🎙️ 대답을 누르거나 ⌨️ 직접 입력으로 말해 보세요.');
+        const canRetry = (state.noSpeechRetries || 0) < 1 && state.handsFree && state.inClass && !state.muted;
+        if (canRetry) {
+          state.noSpeechRetries = (state.noSpeechRetries || 0) + 1;
+          note('잘 안 들렸어요. 마이크를 다시 켜고 한 번 더 들을게요. 바로 말해 보세요.');
+          setTimeout(() => {
+            if (state.inClass && state.handsFree && !state.muted && !state.speaking && !state.busy && !state.recording) startHandsFreeListen();
+          }, 650);
+        } else {
+          state.noSpeechRetries = 0;
+          note('잘 안 들렸어요. 🎙️ 대답을 누르거나 ⌨️ 직접 입력으로 말해 보세요. (위 🎙 표시에서 마이크 이름·음량을 확인할 수 있어요)');
+        }
         return;
       }
       if (now - startedAt > VAD_MAX_MS) {
@@ -984,6 +1446,7 @@
 
   async function startHandsFreeListen() {
     if (!state.inClass || state.muted || state.busy || state.sttBusy || state.sttSending) return;
+    if (live.active || live.connecting) return;
     if (state.speaking || state.recording || state.listening) return;
     const token = state.classToken;
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1073,6 +1536,7 @@
         if (rec.state !== 'inactive') rec.stop();
       } catch (e) { /* 무시 */ }
     }
+    releaseMicTurn();
     renderMic();
     updateCaption();
     updateTeacherState();
@@ -1098,6 +1562,7 @@
     state.recChunks = [];
     state.recorder = null;
     state.recorderSend = false;
+    releaseMicTurn();
     renderMic();
     updateTeacherState();
     if (!shouldSend) {
@@ -1144,6 +1609,7 @@
       if (res.ok && data && data.ok && data.text) {
         state.finalText = String(data.text).trim();
         state.interimText = '';
+        state.noSpeechRetries = 0;
         updateCaption();
         updateTeacherState();
         await sleep(120);
@@ -1179,22 +1645,59 @@
     }
   }
 
+  /* ---------------------------------------------------------- 브라우저 음성인식 폴백 언어 선택 */
+  function currentSrLang() {
+    if (state.srLang) return state.srLang;
+    return teacher().lang || 'en-US';
+  }
+  function srLangLabel() {
+    if (!state.srLang) return `수업 언어 (${(teacher().lang || 'en-US').split('-')[0]})`;
+    const hit = SR_LANGS.find((l) => l.id === state.srLang);
+    return hit ? hit.label : state.srLang;
+  }
+  function updateSrLangUi() {
+    const btn = $('srLangBtn');
+    if (!btn) return;
+    btn.hidden = !(state.inClass && SR) || Boolean(live.active);
+    btn.textContent = `🌐 인식: ${srLangLabel()}`;
+    btn.classList.toggle('is-ko', state.srLang === 'ko-KR');
+  }
+  function cycleSrLang() {
+    const order = ['', 'ko-KR', 'en-US', 'zh-CN'].filter((v, i, arr) => arr.indexOf(v) === i);
+    const idx = order.indexOf(state.srLang || '');
+    const next = order[(idx + 1) % order.length];
+    state.srLang = next;
+    store.settings.srLang = next;
+    saveStore(store);
+    updateSrLangUi();
+    toast(next ? `음성인식 언어를 ${srLangLabel()}(으)로 바꿨어요.` : `음성인식을 수업 언어(${teacher().lang})로 되돌렸어요.`, 2200);
+    if (state.recognition && state.listening && !state.recording) {
+      try {
+        state.recognition.lang = currentSrLang();
+        state.recognition.stop();
+      } catch (e) { /* 무시 */ }
+      if (state.wantListening) setTimeout(() => startBrowserListening(state.srHandsFree), 320);
+    }
+  }
+
   function buildRecognition() {
     if (!SR) return null;
     const rec = new SR();
     rec.continuous = true;
     rec.interimResults = true;
-    rec.lang = teacher().lang;
+    rec.lang = currentSrLang();
     rec.maxAlternatives = 1;
 
     rec.onstart = () => {
       state.listening = true;
+      state.srErrCount = 0;
       renderMic();
       updateTeacherState();
       note('');
     };
 
     rec.onresult = (event) => {
+      state.srErrCount = 0;
       let interim = '';
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         const result = event.results[i];
@@ -1229,9 +1732,20 @@
       } else if (err === 'audio-capture') {
         note('마이크를 찾지 못했어요. 이어폰 마이크나 기기 마이크를 확인해 주세요.');
       } else if (err === 'network') {
-        note('음성인식 서버에 연결이 잠시 끊겼어요. 다시 대답을 눌러 주세요.');
+        note('음성인식 서버에 연결이 잠시 끊겼어요. 다시 이어서 들을게요.');
       }
-      // 'no-speech', 'aborted' 는 무시하고 계속 듣습니다
+      if (err === 'network' || err === 'no-speech' || err === 'aborted') {
+        state.srErrCount = (state.srErrCount || 0) + 1;
+        if (state.wantListening && state.srErrCount <= 3) {
+          setTimeout(() => {
+            if (!state.wantListening || !state.inClass || state.recording) return;
+            try { rec.lang = currentSrLang(); rec.start(); } catch (e) { /* 이미 시작 */ }
+          }, err === 'network' ? 900 : 280);
+        } else if (err === 'network') {
+          note('음성인식이 계속 연결되지 않아요. 🌐 인식 언어를 바꾸거나 ⌨️ 직접 입력으로 이야기해 주세요.');
+        }
+      }
+      // 'no-speech', 'aborted' 는 재시도로 이어 듣습니다
     };
 
     rec.onend = () => {
@@ -1302,7 +1816,8 @@
     stopSpeaking();
     if (!state.recognition) state.recognition = buildRecognition();
     if (!state.recognition) return;
-    state.recognition.lang = teacher().lang;
+    state.recognition.lang = currentSrLang();
+    updateSrLangUi();
     state.wantListening = true;
     state.srHandsFree = Boolean(handsFree);
     state.finalText = '';
@@ -1596,6 +2111,7 @@
   /* ---------------------------------------------------------- 수업 시작/종료 */
   function beginClassFor(profileId) {
     primeAudio();
+    primeMicInGesture();
     state.profileId = profileId;
     saveSettings();
     if (state.pinRequired && !state.pin) {
@@ -1617,7 +2133,28 @@
     }
   }
 
-  function startClass() {
+  function startTurnBasedGreeting(token) {
+    setClassroomMode('turn');
+    state.busy = false;
+    updateTeacherState();
+    const lesson = currentLessonObj();
+    const t = teacher();
+    const greeting = fillName(t.greeting, studentNameForClass());
+    const opening = fillName(lesson.opening, studentNameForClass());
+    const spoken = `${greeting} ${opening}`;
+    setShareText(spoken);
+    state.shareCurrentText = spoken;
+    state.lastTeacherText = spoken;
+    state.history.push({ role: 'teacher', text: spoken });
+    playTeacher(spoken, {
+      onEnd: () => {
+        if (token !== state.classToken) return;
+        onTeacherFinished();
+      },
+    });
+  }
+
+  async function startClass() {
     const token = ++state.classToken;
     const profile = currentProfile();
     const lang = state.language;
@@ -1625,6 +2162,9 @@
     const lesson = nextLessonFor(profile, lang);
     const level = profileLevel(profile);
 
+    if (live.active || live.connecting || live.pc) {
+      await liveStopSession({ skipComplete: true });
+    }
     state.inClass = true;
     state.lessonId = lesson.id;
     state.turns = 0;
@@ -1657,19 +2197,27 @@
     state.missionsDone = [];
     state.currentStudentEntry = null;
     state.report = null;
-    state.sessionStudentName = '';
+    state.noSpeechRetries = 0;
+    state.vadCalibDone = false;
+    state.vadNoise = 0;
+    state.vadThreshold = 0;
+    state.micLost = false;
+    state.micDbfs = -80;
+    // v3.0: 이름 정정은 영구 저장된 nameByProfile 을 사용하고, 수업 시작마다 지우지 않습니다
+    state.sessionStudentName = (store.settings.nameByProfile && store.settings.nameByProfile[profile.id]) || '';
     state.startedAt = Date.now();
     state.lastTurnAt = 0;
     stopWaveLoop();
     stopSpeaking();
-    cancelRecording();
+    if (state.recording) cancelRecording();
+    else cleanupVad();
     if (state.recognition) {
       try { state.recognition.abort ? state.recognition.abort() : state.recognition.stop(); } catch (e) { /* 무시 */ }
     }
 
     // 수업 화면 세팅
     $('lessonTitle').textContent = lessonTitle(lang, lesson);
-    $('lessonMeta').textContent = `${levelLabelFor(profile, lang)} · ${lessonMinutes(lesson)}분 · ${studentDisplayName()}의 수업`;
+    updateLessonMetaText();
     $('teacherPhoto').src = t.photo;
     $('teacherPhoto').alt = `${t.name} 선생님 화상 화면`;
     $('shareAvatar').src = t.photo;
@@ -1696,6 +2244,8 @@
     renderLiveNotes();
     renderLessonPanel();
     stopCamera();
+    setClassroomMode('turn');
+    updateSrLangUi();
 
     $('lobby').hidden = true;
     $('summary').hidden = true;
@@ -1705,22 +2255,27 @@
     startTimer();
     startWaveLoop();
     updateTeacherState();
+    updateMicStatus();
     saveSettings();
 
-    const greeting = fillName(t.greeting, studentNameForClass());
-    const opening = fillName(lesson.opening, studentNameForClass());
-    const spoken = `${greeting} ${opening}`;
-    setShareText(spoken);
-    state.shareCurrentText = spoken;
-    state.lastTeacherText = spoken;
-    state.history.push({ role: 'teacher', text: spoken });
-
-    playTeacher(spoken, {
-      onEnd: () => {
-        if (token !== state.classToken) return;
-        onTeacherFinished();
-      },
-    });
+    // v3.0: 먼저 ⚡ Gemini Live 1 실시간 전화영어를 시도, 실패·한도 초과 시 턴제로 자동 전환
+    if (state.preferLive && state.liveAvailable !== false) {
+      setClassroomMode('live');
+      setEngineBadge('connecting');
+      note('⚡ 실시간 전화영어 선생님에게 연결하는 중이에요…');
+      const result = await liveStart(token);
+      if (token !== state.classToken) return;
+      if (result && result.ok) { note(''); return; }
+      if (result && (result.cancelled || result.reason === 'pin')) return;
+      const msg = (result && result.message) || '실시간 전화영어를 시작하지 못해 일반 턴제 모드로 수업할게요.';
+      note(msg);
+      toast(msg, 3600);
+      if (result && result.reason === 'live_daily_limit') {
+        state.liveRemaining = 0;
+        renderLiveLobbyNote();
+      }
+    }
+    startTurnBasedGreeting(token);
   }
 
   function formatTime(sec) {
@@ -1766,6 +2321,7 @@
 
   function endClass(reason) {
     if (!state.inClass) return;
+    if (live.active || live.connecting || live.pc) liveStopSession();
     state.inClass = false;
     state.classToken += 1;
     clearInterval(state.timerId);
@@ -2199,6 +2755,32 @@
     });
   }
 
+  /* ---------------------------------------------------------- 자유 대화 (수업 중 상시 칩) */
+  function switchToFreeTalk() {
+    if (!state.inClass) return;
+    const profile = currentProfile();
+    const lang = state.language;
+    state.lessonId = 'free';
+    store.settings.lessonByProfile[`${profile.id}:${lang}`] = 'free';
+    saveStore(store);
+    const lesson = currentLessonObj();
+    $('lessonTitle').textContent = lessonTitle(lang, lesson);
+    updateLessonMetaText();
+    renderLessonPanel();
+    closePanel();
+    toast('💬 자유 대화로 바꿨어요. 아무 이야기나 편하게 해 보세요.', 2600);
+    if (live.active) {
+      liveSendText('[System note: The student switched to Free Talk. From now on, chat freely about anything the student wants. Drop the previous lesson theme. Ask in a friendly way what they want to talk about.]', { hidden: true });
+      return;
+    }
+    if (state.busy) return;
+    state.busy = true;
+    updateTeacherState();
+    askTeacher('(next question)', { next: true })
+      .then((data) => applyReply(data, '', { isNext: true }))
+      .catch(() => { state.busy = false; updateTeacherState(); note('자유 대화로 바꿨지만 선생님 응답이 잠시 지연됐어요. 그냥 말해 보셔도 돼요.'); });
+  }
+
   /* ---------------------------------------------------------- AI 대화 */
   function apiHeaders() {
     const headers = { 'Content-Type': 'application/json' };
@@ -2253,6 +2835,13 @@
     const text = String(rawText || '').trim();
     if (!isNext && !text) {
       toast('먼저 🎙️ 대답을 누르고 말해 주세요.');
+      return;
+    }
+    // v3.0: 실시간 전화영어(Gemini Live) 중에는 글로 쓴 말을 Live 세션에 입력 턴으로 전달
+    if (live.active) {
+      if (!isNext) liveSendText(text);
+      if ($('textInput')) $('textInput').value = '';
+      updateSendBtn();
       return;
     }
     if (state.busy) return;
@@ -2313,16 +2902,10 @@
     const paraphrase = data.paraphrase && data.paraphrase.natural ? data.paraphrase : null;
     const koreanNote = String(data.korean_note || '').trim() === '""' ? '' : String(data.korean_note || '').trim();
 
-    // v2.1: 학생이 이름을 정정(fixed correctedStudentName)하면 이번 수업 세션의 이름을 바로 바꿉니다.
+    // v3.0: 이름 정정(correctedStudentName) → 세션 이름 즉시 변경 + nameByProfile 영구 저장
     const corrected = normalizeCorrectedName(data.correctedStudentName, state.language);
     if (corrected && corrected !== studentNameForClass()) {
-      state.sessionStudentName = corrected;
-      const metaEl = $('lessonMeta');
-      if (metaEl && state.inClass) {
-        const lesson = currentLessonObj();
-        metaEl.textContent = `${levelLabelFor(currentProfile(), state.language)} · ${lessonMinutes(lesson)}분 · ${corrected}의 수업`;
-      }
-      toast(`앞으로 ${corrected}(이)라고 부를게요.`, 2600);
+      saveCorrectedName(corrected);
     }
 
     const tagEl = $('shareTag');
@@ -2425,6 +3008,680 @@
     });
   }
 
+  /* ---------------------------------------------------------- v3.0 Gemini Live 1 실시간 전화영어 (WebRTC) */
+  function updateLessonMetaText() {
+    const metaEl = $('lessonMeta');
+    if (!metaEl) return;
+    const profile = currentProfile();
+    const lang = state.language;
+    const lesson = currentLessonObj();
+    metaEl.textContent = `${levelLabelFor(profile, lang)} · ${lessonMinutes(lesson)}분 · ${studentNameForClass()}의 수업`;
+  }
+
+  function setEngineBadge(engine, detail) {
+    const el = $('engineBadge');
+    if (!el) return;
+    el.dataset.engine = engine;
+    if (engine === 'live') el.textContent = '⚡ 실시간 전화영어 · Gemini Live';
+    else if (engine === 'connecting') el.textContent = '⚡ 실시간 연결 중…';
+    else if (engine === 'turn') el.textContent = '🎙 일반 턴제 모드';
+    else el.textContent = '⚡ 실시간 전화영어';
+    el.title = detail || '';
+  }
+
+  function updateLiveButtons() {
+    const isLive = Boolean(live.active);
+    const hf = $('handsFreeBtn'); if (hf) hf.hidden = isLive;
+    const send = $('sendBtn'); if (send) send.hidden = isLive;
+    const mic = $('micBtn'); if (mic) mic.hidden = isLive;
+    const hint = $('hintBtn'); if (hint) hint.hidden = isLive;
+    const sr = $('srLangBtn'); if (sr) sr.hidden = isLive || !SR || !state.inClass;
+    const kb = $('kbBtn'); if (kb) kb.textContent = isLive ? '⌨️ 글로 말하기' : '⌨️ 직접 입력';
+    const cls = $('classroom');
+    if (cls) {
+      cls.classList.toggle('is-live', isLive);
+      cls.classList.toggle('is-turn', !isLive);
+    }
+  }
+
+  function setClassroomMode(mode) {
+    const cls = $('classroom');
+    if (cls) {
+      cls.classList.toggle('is-live', mode === 'live');
+      cls.classList.toggle('is-turn', mode !== 'live');
+    }
+    setEngineBadge(mode === 'live' ? 'live' : 'turn');
+    updateLiveButtons();
+    updateSrLangUi();
+    updateMicStatus();
+  }
+
+  function liveSendEvent(ev) {
+    if (!ev) return false;
+    if (live.dc && live.dc.readyState === 'open') {
+      try {
+        live.dc.send(JSON.stringify(ev));
+        return true;
+      } catch (e) { /* 큐에 넣기 */ }
+    }
+    live.pendingSend.push(ev);
+    return false;
+  }
+
+  function flushPendingLiveSends() {
+    if (!live.dc || live.dc.readyState !== 'open') return;
+    const queue = live.pendingSend.splice(0, live.pendingSend.length);
+    queue.forEach((ev) => {
+      try { live.dc.send(JSON.stringify(ev)); } catch (e) { /* 무시 */ }
+    });
+  }
+
+  function liveSendText(text, opts) {
+    const o = opts || {};
+    const t = String(text || '').trim();
+    if (!t) return;
+    if (!o.hidden) {
+      if (state.shareCurrentText) {
+        addHistoryBubble('teacher', state.shareCurrentText);
+        state.shareCurrentText = '';
+      }
+      addHistoryBubble('student', t, { tag: '⌨️ 내가 쓴 말' });
+      state.turns += 1;
+      state.history.push({ role: 'student', text: t });
+      maybePersistNameCorrection(t);
+    }
+    liveSendEvent({ event_type: 'input', content: [{ type: 'text', text: t }] });
+  }
+
+  function liveDisconnectPeer() {
+    live.dcOpen = false;
+    if (live.dc) {
+      try {
+        live.dc.onmessage = null; live.dc.onopen = null; live.dc.onclose = null; live.dc.onerror = null;
+        live.dc.close();
+      } catch (e) { /* 무시 */ }
+    }
+    live.dc = null;
+    if (live.pc) {
+      try {
+        live.pc.ontrack = null; live.pc.onconnectionstatechange = null;
+        live.pc.close();
+      } catch (e) { /* 무시 */ }
+    }
+    live.pc = null;
+    if (live.audioEl) {
+      try { live.audioEl.pause(); } catch (e) { /* 무시 */ }
+      try { live.audioEl.srcObject = null; } catch (e) { /* 무시 */ }
+    }
+  }
+
+  function stopLiveLevelMeter() {
+    if (live.levelTimer) clearInterval(live.levelTimer);
+    live.levelTimer = null;
+    live.levelAnalyser = null;
+    live.levelData = null;
+    if (live.levelCtx) {
+      try { live.levelCtx.close(); } catch (e) { /* 무시 */ }
+    }
+    live.levelCtx = null;
+  }
+
+  function startLiveLevelMeter() {
+    stopLiveLevelMeter();
+    if (!live.stream) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      live.levelCtx = new AC();
+      if (live.levelCtx.state === 'suspended') live.levelCtx.resume().catch(() => {});
+      const src = live.levelCtx.createMediaStreamSource(live.stream);
+      const analyser = live.levelCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.55;
+      src.connect(analyser);
+      live.levelAnalyser = analyser;
+      live.levelData = new Uint8Array(analyser.fftSize);
+      live.levelTimer = setInterval(() => {
+        if (!live.levelAnalyser || !live.levelData) return;
+        let sum = 0;
+        try {
+          live.levelAnalyser.getByteTimeDomainData(live.levelData);
+          for (let i = 0; i < live.levelData.length; i += 1) {
+            const v = (live.levelData[i] - 128) / 128;
+            sum += v * v;
+          }
+        } catch (e) { /* 무시 */ }
+        const rms = Math.sqrt(sum / live.levelData.length);
+        const dbfs = rms > 0 ? Math.max(-80, Math.min(0, 20 * Math.log10(rms))) : -80;
+        state.micDbfs = dbfs;
+        state.micLevel = Math.min(1, rms * 4.5);
+        updateMicStatus();
+      }, 120);
+    } catch (e) { /* 무시 */ }
+  }
+
+  function liveSetUserCaption(t) {
+    state.finalText = t.finalText || '';
+    state.interimText = t.interimText || '';
+    updateCaption();
+  }
+
+  function handleLiveChannelMessage(raw) {
+    const process = (text) => {
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch (e) { return; }
+      const events = Array.isArray(parsed && parsed.events) ? parsed.events : [parsed];
+      events.forEach(handleLiveEvent);
+    };
+    if (typeof raw === 'string') { process(raw); return; }
+    try {
+      if (raw && typeof raw.text === 'function') raw.text().then(process).catch(() => {});
+      else process(new TextDecoder().decode(raw));
+    } catch (e) { /* 무시 */ }
+  }
+
+  function handleLiveEvent(ev) {
+    if (!ev || !ev.event_type) return;
+    live.gotEvent = true;
+    const et = ev.event_type;
+    if (et === 'output.transcript.start') {
+      const id = ev.transcript_id || (`tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
+      const t = { source: ev.source === 'user' ? 'user' : 'model', finalText: '', interimText: '' };
+      live.transcripts.set(id, t);
+      if (t.source === 'user') {
+        state.listening = true;
+        state.captionBusy = false;
+        state.finalText = '';
+        state.interimText = '';
+        updateCaption();
+        renderMic();
+        updateTeacherState();
+      }
+      return;
+    }
+    if (et === 'output.transcript.delta') {
+      const t = live.transcripts.get(ev.transcript_id);
+      if (!t || !ev.text) return;
+      if (ev.transcription_type === 'interim') {
+        t.interimText = String(ev.text || '');
+      } else {
+        t.finalText = (t.finalText || '') + String(ev.text || '');
+        t.interimText = '';
+      }
+      if (t.source === 'user') {
+        liveSetUserCaption(t);
+      } else {
+        setShareText((t.finalText + (t.interimText ? ` ${t.interimText}` : '')).trim());
+      }
+      return;
+    }
+    if (et === 'output.transcript.stop') {
+      const t = live.transcripts.get(ev.transcript_id);
+      if (!t) return;
+      live.transcripts.delete(ev.transcript_id);
+      const text = String(t.finalText || t.interimText || '').trim();
+      if (t.source === 'user') {
+        state.listening = false;
+        state.finalText = '';
+        state.interimText = '';
+        updateCaption();
+        renderMic();
+        updateTeacherState();
+        if (!text) return;
+        if (state.shareCurrentText) {
+          addHistoryBubble('teacher', state.shareCurrentText);
+          state.shareCurrentText = '';
+        }
+        addHistoryBubble('student', text, { tag: '🎙 내가 한 말' });
+        state.history.push({ role: 'student', text });
+        state.turns += 1;
+        maybePersistNameCorrection(text);
+      } else if (text) {
+        if (state.shareCurrentText && state.shareCurrentText !== text) {
+          addHistoryBubble('teacher', state.shareCurrentText);
+        }
+        setShareText(text);
+        state.shareCurrentText = text;
+        state.lastTeacherText = text;
+        state.history.push({ role: 'teacher', text });
+      }
+      return;
+    }
+    if (et === 'output.audio.start') {
+      setTalking(true);
+      return;
+    }
+    if (et === 'output.audio.stop') {
+      return;
+    }
+    if (et === 'output.interrupted') {
+      setTalking(false);
+      return;
+    }
+    if (et === 'interaction.status_update') {
+      const st = ev.status;
+      if (st === 'in_progress' || st === 'requires_action') {
+        state.busy = true;
+        updateTeacherState();
+      } else if (st === 'idle') {
+        state.busy = false;
+        setTalking(false);
+        updateTeacherState();
+      }
+      return;
+    }
+    if (et === 'interaction.requires_reconnection') {
+      liveReconnect();
+      return;
+    }
+    if (et === 'interaction.completed' || et === 'interaction.cancelled') {
+      if (live.active && !live.finalizing) {
+        live.active = false;
+        state.busy = false;
+        updateTeacherState();
+      }
+      return;
+    }
+    if (et === 'error') {
+      const code = String((ev.error && (ev.error.code || ev.error.status)) || '');
+      const msg = String((ev.error && ev.error.message) || '');
+      if (/quota|rate_limit|too_many|resource_exhausted/i.test(`${code} ${msg}`)) {
+        liveFatal('quota', '실시간 대화 무료 할당량에 도달했어요. 일반 턴제 모드로 이어서 수업할게요.');
+      }
+      return;
+    }
+  }
+
+  function liveEndToken(interactionId, authToken) {
+    if (!interactionId || !authToken) return;
+    try {
+      fetch('/api/live/end', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ interactionId, authToken }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch (e) { /* 무시 */ }
+  }
+
+  async function liveStopSession(opts) {
+    if (live.finalizing) return false;
+    const o = opts || {};
+    live.finalizing = true;
+    const wasActive = live.active || live.connecting || Boolean(live.pc);
+    live.active = false;
+    live.connecting = false;
+    stopLiveLevelMeter();
+    try {
+      if (live.dc && live.dc.readyState === 'open' && !o.skipComplete) {
+        try { live.dc.send(JSON.stringify({ event_type: 'interaction.complete' })); } catch (e) { /* 무시 */ }
+        await sleep(220);
+      }
+    } catch (e) { /* 무시 */ }
+    liveDisconnectPeer();
+    if (live.stream) {
+      try { live.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+    }
+    live.stream = null;
+    if (state.micStream) {
+      try { state.micStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* 무시 */ }
+      state.micStream = null;
+    }
+    const iid = live.interactionId;
+    const tok = live.authToken;
+    live.interactionId = '';
+    live.authToken = '';
+    live.transcripts.clear();
+    live.pendingSend = [];
+    setAudioSessionType('playback');
+    setTimeout(() => setAudioSessionType('auto'), 400);
+    if (iid && tok && !o.keepToken) liveEndToken(iid, tok);
+    live.finalizing = false;
+    updateLiveButtons();
+    return wasActive;
+  }
+
+  async function liveHandleMicTrackEnded() {
+    if (!live.active || live.finalizing) return;
+    toast('마이크 연결이 끊겨 다시 연결할게요…', 2000);
+    await liveReplaceMicTrack();
+  }
+
+  async function liveReplaceMicTrack() {
+    if (!live.pc || !live.active) return;
+    try {
+      const stream = await openMicStream({ deviceId: state.micDeviceId || '' });
+      const track = stream.getAudioTracks()[0];
+      const senders = live.pc.getSenders().filter((s) => s.track && s.track.kind === 'audio');
+      let ok = false;
+      for (const sender of senders) {
+        if (track) { await sender.replaceTrack(track); ok = true; }
+      }
+      if (!ok) {
+        stream.getTracks().forEach((t) => t.stop());
+        toast('마이크를 다시 연결하지 못했어요. 수업을 다시 시작해 주세요.', 2600);
+        return;
+      }
+      const old = live.stream;
+      live.stream = stream;
+      if (old && old !== stream) old.getTracks().forEach((t) => t.stop());
+      state.micStream = stream;
+      if (state.muted && track) track.enabled = false;
+      startLiveLevelMeter();
+      toast(`마이크를 다시 연결했어요: ${track.label || state.micLabel || '마이크'}`, 2400);
+    } catch (e) {
+      toast('마이크를 다시 연결하지 못했어요. 권한을 확인해 주세요.', 2600);
+    }
+  }
+
+  async function liveReconnect() {
+    if (!live.active || live.reconnecting || live.finalizing) return;
+    live.reconnecting = true;
+    try {
+      const ok = await liveConnectWebRtc({ interactionId: live.interactionId, authToken: live.authToken }, state.classToken);
+      if (ok) {
+        flushPendingLiveSends();
+        toast('실시간 연결을 다시 이어 붙였어요.', 1800);
+      } else {
+        liveFatal('reconnect', '실시간 연결이 끊겨 일반 턴제 모드로 이어서 수업할게요.');
+      }
+    } finally {
+      live.reconnecting = false;
+    }
+  }
+
+  async function liveConnectWebRtc(data, classToken) {
+    try {
+      liveDisconnectPeer();
+      if (typeof RTCPeerConnection !== 'function') {
+        live.lastError = '이 브라우저에서는 실시간 음성 연결을 지원하지 않아요.';
+        return false;
+      }
+      const pc = new RTCPeerConnection();
+      live.pc = pc;
+      const stream = live.stream;
+      if (stream) stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
+      try { pc.addTransceiver('video', { direction: 'recvonly' }); } catch (e) { /* 무시 */ }
+
+      const dc = pc.createDataChannel('events');
+      dc.binaryType = 'arraybuffer';
+      live.dc = dc;
+      dc.onopen = () => { live.dcOpen = true; flushPendingLiveSends(); };
+      dc.onmessage = (ev) => handleLiveChannelMessage(ev.data);
+      dc.onerror = () => {};
+      dc.onclose = () => {
+        if (live.active && !live.finalizing && !live.reconnecting) {
+          liveFatal('datachannel', '실시간 연결이 끊겨 일반 턴제 모드로 이어서 수업할게요.');
+        }
+      };
+
+      const audio = $('liveAudio');
+      live.audioEl = audio;
+      if (audio) {
+        audio.autoplay = true;
+        audio.playsInline = true;
+        const p = audio.play && audio.play();
+        if (p && p.catch) p.catch(() => {});
+      }
+      pc.ontrack = (ev) => {
+        const remoteStream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+        if (audio) {
+          audio.srcObject = remoteStream;
+          const p = audio.play && audio.play();
+          if (p && p.catch) p.catch(() => {});
+        }
+        if (ev.track && ev.track.kind === 'audio') {
+          ev.track.onunmute = () => setTalking(true);
+          ev.track.onmute = () => setTalking(false);
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc !== live.pc) return;
+        if (pc.connectionState === 'failed' && live.active && !live.finalizing && !live.reconnecting) {
+          liveFatal('ice_failed', '실시간 음성 연결이 끊겨 일반 턴제 모드로 이어서 수업할게요.');
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const offerSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
+      const res = await fetch('/api/live/webrtc', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ interactionId: data.interactionId, authToken: data.authToken, offerSdp }),
+      });
+      const answer = await res.json().catch(() => ({}));
+      if (!res.ok || !answer.ok || !answer.answerSdp) {
+        live.lastError = (answer && answer.message) || 'WebRTC 연결에 실패했어요.';
+        liveDisconnectPeer();
+        return false;
+      }
+      if (classToken && classToken !== state.classToken) {
+        liveDisconnectPeer();
+        return false;
+      }
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer.answerSdp });
+      const opened = await new Promise((resolve) => {
+        if (dc.readyState === 'open') return resolve(true);
+        const timer = setTimeout(() => resolve(false), 9000);
+        dc.addEventListener('open', () => { clearTimeout(timer); resolve(true); }, { once: true });
+        dc.addEventListener('error', () => { clearTimeout(timer); resolve(false); }, { once: true });
+      });
+      if (!opened) {
+        live.lastError = '실시간 데이터 연결이 열리지 않았어요.';
+        liveDisconnectPeer();
+        return false;
+      }
+      return true;
+    } catch (err) {
+      live.lastError = '실시간 음성 연결에 실패했어요.';
+      liveDisconnectPeer();
+      return false;
+    }
+  }
+
+  /** startClass에서 호출: 세션 토큰 발급 → 마이크 → WebRTC → 첫 인사 지시 */
+  async function liveStart(classToken) {
+    const profile = currentProfile();
+    const lang = state.language;
+    const lesson = currentLessonObj();
+    const t = teacher();
+    live.connecting = true;
+    live.active = false;
+    live.lastError = '';
+    live.gotEvent = false;
+    state.busy = false;
+    updateLiveButtons();
+
+    // 사용자 제스처 안에서 마이크 열기(이미 프리웜된 스트림이 있으면 재사용)
+    const micPromise = (async () => {
+      if (state.prewarmPromise) {
+        try { await state.prewarmPromise; } catch (e) { /* 무시 */ }
+        state.prewarmPromise = null;
+      }
+      if (state.micStream && state.micStream.active && !state.micLost) return state.micStream;
+      const s = await openMicStream();
+      state.micStream = s;
+      return s;
+    })().catch((e) => ({ __micError: e }));
+
+    let data = null;
+    try {
+      const res = await fetch('/api/live/token', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          language: lang,
+          level: profileLevel(profile),
+          studentName: studentNameForClass(),
+          teacherName: t.aiName || t.name,
+          lesson: { id: lesson.id, title: lesson.title, subtitle: lesson.subtitle || '', phrases: lesson.phrases || [] },
+        }),
+      });
+      if (res.status === 401) {
+        live.connecting = false;
+        state.busy = false;
+        updateLiveButtons();
+        openPin(() => { startClass(); });
+        return { ok: false, reason: 'pin' };
+      }
+      data = await res.json().catch(() => ({}));
+      if (!res.ok || !data || !data.ok) {
+        live.connecting = false;
+        state.busy = false;
+        updateLiveButtons();
+        return {
+          ok: false,
+          reason: (data && data.error) || `http_${res.status}`,
+          message: (data && data.message) || '실시간 전화영어를 시작하지 못했어요. 일반 턴제 모드로 이어서 수업할게요.',
+        };
+      }
+    } catch (err) {
+      live.connecting = false;
+      state.busy = false;
+      updateLiveButtons();
+      return { ok: false, reason: 'network', message: '실시간 전화영어 서버에 연결하지 못했어요. 일반 턴제 모드로 이어서 수업할게요.' };
+    }
+    if (classToken !== state.classToken) {
+      live.connecting = false;
+      liveEndToken(data.interactionId, data.authToken);
+      updateLiveButtons();
+      return { ok: false, cancelled: true };
+    }
+
+    const mic = await micPromise;
+    if (!mic || mic.__micError) {
+      live.connecting = false;
+      updateLiveButtons();
+      liveEndToken(data.interactionId, data.authToken);
+      return { ok: false, reason: 'mic', message: '마이크를 켤 수 없어 실시간 전화영어 대신 일반 턴제 모드로 수업할게요. 마이크 권한을 확인해 주세요.' };
+    }
+    live.stream = mic;
+    if (!state.micStream) state.micStream = mic;
+
+    const ok = await liveConnectWebRtc(data, classToken);
+    if (!ok) {
+      live.connecting = false;
+      const wasMic = live.stream;
+      if (wasMic) { try { wasMic.getTracks().forEach((tr) => tr.stop()); } catch (e) { /* 무시 */ } }
+      live.stream = null;
+      if (state.micStream === wasMic) state.micStream = null;
+      setAudioSessionType('playback');
+      setTimeout(() => setAudioSessionType('auto'), 400);
+      liveEndToken(data.interactionId, data.authToken);
+      updateLiveButtons();
+      return { ok: false, reason: 'webrtc', message: live.lastError || '실시간 음성 연결에 실패했어요. 일반 턴제 모드로 이어서 수업할게요.' };
+    }
+    if (classToken !== state.classToken) {
+      liveEndToken(data.interactionId, data.authToken);
+      await liveStopSession({ keepToken: true });
+      return { ok: false, cancelled: true };
+    }
+
+    live.interactionId = data.interactionId;
+    live.authToken = data.authToken;
+    live.model = data.model || 'gemini-live-1';
+    live.active = true;
+    live.connecting = false;
+    live.finalizing = false;
+    state.busy = false;
+    if (typeof data.remaining === 'number') {
+      state.liveRemaining = data.remaining;
+      state.liveLimit = data.limit;
+      state.liveAvailable = true;
+    }
+    setClassroomMode('live');
+    setEngineBadge('live', `${live.model} · 오늘 남은 횟수 ${state.liveRemaining != null ? state.liveRemaining : '-'}회`);
+    startLiveLevelMeter();
+    state.muted = false;
+    updateMuteUi();
+    note('');
+    updateTeacherState();
+    // 통화 시작: 선생님이 먼저 인사하고 주제를 꺼내도록 첫 텍스트 턴 전송
+    const freeNote = lesson && lesson.id === 'free'
+      ? ' Since this is Free Talk, ask what the student wants to talk about.'
+      : '';
+    liveSendText(`[Class start. Greet ${studentNameForClass()} warmly now as ${t.name} in the target language.${freeNote}]`, { hidden: true });
+    return { ok: true };
+  }
+
+  /** 실시간 세션이 도중에 끊겼을 때: 안내 후 기존 턴제 모드로 끊김 없이 이어서 */
+  function liveFatal(code, message) {
+    if (!state.inClass || live.finalizing) return;
+    const token = state.classToken;
+    const msg = message || '실시간 연결에 문제가 생겨 일반 턴제 모드로 이어서 수업할게요.';
+    liveStopSession({ skipComplete: true }).finally(() => {
+      if (!state.inClass || token !== state.classToken) return;
+      setClassroomMode('turn');
+      state.busy = false;
+      state.listening = false;
+      state.recording = false;
+      renderMic();
+      updateCaption();
+      updateTeacherState();
+      note(msg);
+      toast(msg, 3400);
+      const line = state.language === 'zh'
+        ? '好，我们换成普通通话模式继续吧。你想说什么？'
+        : "Okay, let's keep going in the regular call mode. What would you like to say next?";
+      setShareText(line);
+      state.shareCurrentText = line;
+      state.lastTeacherText = line;
+      state.history.push({ role: 'teacher', text: line });
+      playTeacher(line, {
+        onEnd: () => {
+          if (token !== state.classToken) return;
+          onTeacherFinished();
+        },
+      });
+    });
+  }
+
+  /* ---------------------------------------------------------- 이름 정정 자동 영구 저장 (실시간 전사·턴제 공통) */
+  function saveCorrectedName(corrected, opts) {
+    const o = opts || {};
+    const clean = normalizeCorrectedName(corrected, state.language);
+    if (!clean) return '';
+    if (clean === studentNameForClass() && !o.force) return clean;
+    const profile = currentProfile();
+    state.sessionStudentName = clean;
+    if (profile && profile.id) {
+      store.settings.nameByProfile[profile.id] = clean;
+      if (profile.custom) profile.name = clean;
+      saveStore(store);
+      renderLobby();
+    }
+    updateLessonMetaText();
+    toast(`앞으로 ${clean}(이)라고 부를게요. 이름을 저장했어요.`, 2600);
+    return clean;
+  }
+
+  function detectNameCorrectionText(text) {
+    const s = String(text || '').trim();
+    if (!s) return '';
+    const patterns = [
+      /(?:내\s*)?이름(?:은|이|을)?[^.?!。\n]{0,20}?(?:아니라|아니고|말고)\s*([A-Za-z\u4e00-\u9fff]{2,12}|[가-힣]{2,4})/,
+      /(?:지금부터|앞으로|오늘부터)\s*([A-Za-z\u4e00-\u9fff]{2,12}|[가-힣]{2,4})\s*(?:라고|이라고|로|으로)\s*(?:불러|불러줘|불러 주세요|해)/,
+      /([A-Za-z\u4e00-\u9fff]{2,12}|[가-힣]{2,4})\s*(?:라고|이라고)\s*불러\s*(?:줘|주세요|봐)/,
+      /call me\s+([A-Za-z\u4e00-\u9fff]{2,12})/i,
+      /(?:my name is wrong|not my name|change my name)[^.?!\n]{0,30}?(?:call me|it'?s|i'?m)\s+([A-Za-z][A-Za-z-]{1,14})/i,
+    ];
+    for (const re of patterns) {
+      const m = s.match(re);
+      if (m && m[1]) {
+        const cand = m[1].trim();
+        if (!/^(name|wrong|not|please|sorry|okay|ok)$/i.test(cand)) return cand;
+      }
+    }
+    return '';
+  }
+
+  function maybePersistNameCorrection(text) {
+    const cand = detectNameCorrectionText(text);
+    if (!cand) return;
+    saveCorrectedName(cand);
+  }
+
   /* ---------------------------------------------------------- 카메라 */
   function updateCamUi() {
     const camBtn = $('camBtn');
@@ -2482,12 +3739,21 @@
   function toggleMute() {
     state.muted = !state.muted;
     if (state.muted) stopListening(true);
+    if (live.active && live.stream) {
+      try {
+        live.stream.getAudioTracks().forEach((t) => { t.enabled = !state.muted; });
+      } catch (e) { /* 무시 */ }
+    }
     updateMuteUi();
     updateTeacherState();
     toast(state.muted ? '마이크를 껐어요. 다시 누르면 켜져요.' : '마이크를 켰어요.', 1800);
   }
 
   function toggleHandsFree() {
+    if (live.active) {
+      toast('실시간 전화영어에서는 자동으로 듣고 말해요. 주제를 바꾸려면 💬 자유 대화를 눌러 보세요.', 2400);
+      return;
+    }
     state.handsFree = !state.handsFree;
     saveSettings();
     updateHandsFreeUi();
@@ -2543,6 +3809,48 @@
     });
 
     $('addProfileBtn').addEventListener('click', openAddProfile);
+    $('micTestBtn').addEventListener('click', () => { primeAudio(); openMicTest(); });
+    $('micTestClose').addEventListener('click', closeMicTest);
+    $('micTestStart').addEventListener('click', () => { primeAudio(); startMicTest(); });
+    $('micTestStop').addEventListener('click', () => stopMicTest(false));
+    $('micTestModal').addEventListener('click', (e) => {
+      if (e.target === $('micTestModal')) closeMicTest();
+    });
+    $('micDeviceSelect').addEventListener('change', () => {
+      const sel = $('micDeviceSelect');
+      state.micDeviceId = sel.value || '';
+      const opt = sel.options[sel.selectedIndex];
+      state.micDeviceLabel = state.micDeviceId && opt ? opt.textContent : '';
+      saveMicPref();
+      if (micTest.running) startMicTest();
+    });
+    $('engineModeBtn').addEventListener('click', () => {
+      state.preferLive = !state.preferLive;
+      store.settings.preferLive = state.preferLive;
+      saveStore(store);
+      renderLiveLobbyNote();
+      toast(state.preferLive ? '⚡ 다음 수업부터 실시간 전화영어(Gemini Live)를 먼저 시도해요.' : '🎙 일반 턴제 모드만 사용할게요.', 2400);
+    });
+    $('editNameCancel').addEventListener('click', closeEditName);
+    $('editNameOk').addEventListener('click', submitEditName);
+    $('editNameInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitEditName();
+    });
+    $('editNameModal').addEventListener('click', (e) => {
+      if (e.target === $('editNameModal')) closeEditName();
+    });
+    $('freeTalkChip').addEventListener('click', () => { primeAudio(); switchToFreeTalk(); });
+    $('srLangBtn').addEventListener('click', cycleSrLang);
+    $('micStatus').addEventListener('click', () => {
+      if (live.active) liveReplaceMicTrack();
+      else if (!state.recording) openMicTest();
+    });
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', () => {
+        refreshMicDevices();
+        if (state.inClass && !live.active) toast('마이크·이어폰 연결이 바뀌었어요. 다음 차례에 새 장치로 다시 들을게요.', 2200);
+      });
+    }
     $('addTypeAdult').addEventListener('click', () => { addStage = 'adult'; renderAddType(); });
     $('addTypeKids').addEventListener('click', () => { addStage = 'kids'; renderAddType(); });
     $('addProfileCancel').addEventListener('click', closeAddProfile);
@@ -2649,6 +3957,10 @@
     });
     $('nextBtn').addEventListener('click', () => {
       primeAudio();
+      if (live.active) {
+        liveSendText('[System note: The student pressed Next. Give a very short reaction to what they said and ask one new, simple question.]', { hidden: true });
+        return;
+      }
       if (state.busy) return;
       if (state.recording) cancelRecording();
       const text = (state.finalText + ' ' + state.interimText).replace(/\s+/g, ' ').trim();
@@ -2658,6 +3970,7 @@
 
     $('againBtn').addEventListener('click', () => {
       primeAudio();
+      primeMicInGesture();
       $('summary').hidden = true;
       startClass();
     });
@@ -2696,6 +4009,7 @@
     document.addEventListener('click', primeAudio, true);
 
     window.addEventListener('beforeunload', () => {
+      if (live.active || live.connecting || live.pc) liveStopSession({ skipComplete: true });
       stopSpeaking();
       stopListening(false);
       stopCamera();
@@ -2733,9 +4047,25 @@
       if (data.degraded) {
         toast('아직 AI 키가 연결되지 않았어요. Render 환경변수에 GEMINI_API_KEY를 넣어 주세요.', 5200);
       }
+      if (data.live) {
+        state.liveAvailable = Boolean(data.live.configured);
+        if (typeof data.live.remaining === 'number') state.liveRemaining = data.live.remaining;
+        if (typeof data.live.limit === 'number') state.liveLimit = data.live.limit;
+      }
     } catch (e) {
       /* 헬스 체크 실패는 수업을 막지 않습니다 */
     }
+    try {
+      const r2 = await fetch('/api/live/status', { headers: { Accept: 'application/json' } });
+      const d2 = await r2.json();
+      if (d2 && d2.ok) {
+        state.liveAvailable = Boolean(d2.available);
+        if (typeof d2.remaining === 'number') state.liveRemaining = d2.remaining;
+        if (typeof d2.limit === 'number') state.liveLimit = d2.limit;
+      }
+    } catch (e) { /* 무시 */ }
+    renderLiveLobbyNote();
+    refreshMicDevices();
   }
 
   if (document.readyState === 'loading') {
