@@ -141,6 +141,8 @@
     levelData: null,
     levelTimer: null,
     gotEvent: false,
+    remoteStream: null,
+    dcLocal: null,
   };
 
   /* ---------------------------------------------------------- 저장소 */
@@ -589,7 +591,10 @@
     $('editNameInput').value = profileDisplayName(p);
     $('editNameError').hidden = true;
     $('editNameModal').hidden = false;
-    setTimeout(() => $('editNameInput').focus(), 120);
+    setTimeout(() => {
+      $('editNameInput').focus();
+      try { $('editNameInput').select(); } catch (e) { /* 무시 */ }
+    }, 120);
   }
   function closeEditName() {
     editingProfileId = null;
@@ -3095,6 +3100,7 @@
 
   function liveDisconnectPeer() {
     live.dcOpen = false;
+    live.dcLocal = null;
     if (live.dc) {
       try {
         live.dc.onmessage = null; live.dc.onopen = null; live.dc.onclose = null; live.dc.onerror = null;
@@ -3102,6 +3108,7 @@
       } catch (e) { /* 무시 */ }
     }
     live.dc = null;
+    live.remoteStream = null;
     if (live.pc) {
       try {
         live.pc.ontrack = null; live.pc.onconnectionstatechange = null;
@@ -3403,20 +3410,40 @@
       if (stream) stream.getAudioTracks().forEach((track) => pc.addTrack(track, stream));
       try { pc.addTransceiver('video', { direction: 'recvonly' }); } catch (e) { /* 무시 */ }
 
-      const dc = pc.createDataChannel('events');
-      dc.binaryType = 'arraybuffer';
-      live.dc = dc;
-      dc.onopen = () => { live.dcOpen = true; flushPendingLiveSends(); };
-      dc.onmessage = (ev) => handleLiveChannelMessage(ev.data);
-      dc.onerror = () => {};
-      dc.onclose = () => {
-        if (live.active && !live.finalizing && !live.reconnecting) {
-          liveFatal('datachannel', '실시간 연결이 끊겨 일반 턴제 모드로 이어서 수업할게요.');
+      const attachChannel = (channel, isIncoming) => {
+        if (!channel) return;
+        channel.binaryType = 'arraybuffer';
+        // 서버가 직접 여는 'events' 채널이 오면 그쪽을 우선 사용합니다(SDK 와 동일한 방식).
+        if (isIncoming || !live.dc || live.dc.readyState !== 'open') live.dc = channel;
+        channel.onopen = () => {
+          live.dcOpen = true;
+          if (channel === live.dc) flushPendingLiveSends();
+        };
+        channel.onmessage = (ev) => handleLiveChannelMessage(ev.data);
+        channel.onerror = () => {};
+        channel.onclose = () => {
+          if (channel === live.dc && live.active && !live.finalizing && !live.reconnecting) {
+            liveFatal('datachannel', '실시간 연결이 끊겨 일반 턴제 모드로 이어서 수업할게요.');
+          }
+        };
+        if (channel.readyState === 'open') {
+          live.dcOpen = true;
+          if (channel === live.dc) flushPendingLiveSends();
         }
+      };
+
+      const dc = pc.createDataChannel('events');
+      live.dcLocal = dc;
+      attachChannel(dc, false);
+      pc.ondatachannel = (ev) => {
+        const ch = ev && ev.channel;
+        if (!ch) return;
+        if (ch.label === 'events' || ch.label === '' || ch.label === undefined) attachChannel(ch, true);
       };
 
       const audio = $('liveAudio');
       live.audioEl = audio;
+      live.remoteStream = new MediaStream();
       if (audio) {
         audio.autoplay = true;
         audio.playsInline = true;
@@ -3424,9 +3451,12 @@
         if (p && p.catch) p.catch(() => {});
       }
       pc.ontrack = (ev) => {
-        const remoteStream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
-        if (audio) {
-          audio.srcObject = remoteStream;
+        // 오디오·비디오 트랙이 따로 들어오므로 하나의 원격 스트림으로 모아야 합니다.
+        if (ev.track && live.remoteStream && !live.remoteStream.getTracks().includes(ev.track)) {
+          live.remoteStream.addTrack(ev.track);
+        }
+        if (audio && live.remoteStream) {
+          if (audio.srcObject !== live.remoteStream) audio.srcObject = live.remoteStream;
           const p = audio.play && audio.play();
           if (p && p.catch) p.catch(() => {});
         }
@@ -3462,10 +3492,15 @@
       }
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.answerSdp });
       const opened = await new Promise((resolve) => {
-        if (dc.readyState === 'open') return resolve(true);
-        const timer = setTimeout(() => resolve(false), 9000);
-        dc.addEventListener('open', () => { clearTimeout(timer); resolve(true); }, { once: true });
-        dc.addEventListener('error', () => { clearTimeout(timer); resolve(false); }, { once: true });
+        const isOpen = () => Boolean(live.dc && live.dc.readyState === 'open');
+        if (isOpen()) return resolve(true);
+        const timer = setTimeout(() => resolve(isOpen()), 9000);
+        const poll = setInterval(() => {
+          if (isOpen()) { clearTimeout(timer); clearInterval(poll); resolve(true); }
+        }, 120);
+        pc.addEventListener('datachannel', () => {
+          if (isOpen()) { clearTimeout(timer); clearInterval(poll); resolve(true); }
+        });
       });
       if (!opened) {
         live.lastError = '실시간 데이터 연결이 열리지 않았어요.';
