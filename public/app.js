@@ -3210,7 +3210,8 @@
       const t = live.transcripts.get(ev.transcript_id);
       if (!t || !ev.text) return;
       if (ev.transcription_type === 'interim') {
-        t.interimText = String(ev.text || '');
+        // interim delta 는 조각 단위로 옵니다(빈 문자열이면 대기 중인 임시 꼬리 지우기)
+        t.interimText = ev.text === '' ? '' : ((t.interimText || '') + String(ev.text || ''));
       } else {
         t.finalText = (t.finalText || '') + String(ev.text || '');
         t.interimText = '';
@@ -3283,9 +3284,7 @@
     }
     if (et === 'interaction.completed' || et === 'interaction.cancelled') {
       if (live.active && !live.finalizing) {
-        live.active = false;
-        state.busy = false;
-        updateTeacherState();
+        liveFatal('completed', '실시간 세션이 끝나 일반 턴제 모드로 이어서 수업할게요.');
       }
       return;
     }

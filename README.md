@@ -1,7 +1,11 @@
 # 🎓 지윤 AI 화상 튜터 (jiyoon-ai-tutor)
 
 **실제 선생님과 실시간 화상수업하는 느낌의 AI 영어·중국어 화상 회화 웹앱**입니다.
-20분 화상영어 수업을 대신할 수 있도록 실제 웹캠 화상통화 화면처럼 만들었습니다. (현재 **v2.1.0**)
+20분 화상영어 수업을 대신할 수 있도록 실제 웹캠 화상통화 화면처럼 만들었습니다. (현재 **v3.0.0**)
+
+- ⚡ **v3.0 실시간 전화영어(Gemini Live 1 · WebRTC)**: 수업을 시작하면 먼저 Gemini Live 1 실시간 통화로 연결해 끼어들기·자동 VAD·실시간 전사 말풍선으로 전화영어처럼 대화합니다. 서버(`POST /api/live/token`)가 `store:false` 세션과 interaction-scoped 단기 토큰만 발급하고 API 키는 절대 내려보내지 않습니다. 전사된 대화는 그대로 기존 `/api/report` 성적표·교정노트·플래시카드로 이어집니다. **하루 20회 무료 한도**(서버 카운터 + Google 429 감지)에 닿거나 WebRTC·마이크 연결이 실패하면 안내 후 **기존 무료 턴제 모드(Groq/Edge TTS)로 자동 폴백**하고 화면 배지(`⚡ 실시간 전화영어` / `🎙 일반 턴제 모드`)로 현재 모드를 표시합니다.
+- 🎙 **v3.0 마이크 P0 수정**: iOS Safari `navigator.audioSession` 우회(`auto` → `getUserMedia` → `play-and-record`, TTS 중엔 트랙 정리 후 `playback` → `auto`), `enumerateDevices` 마이크 장치 선택 + 실제 잡힌 `track.label`·dBFS 음량 미터, `devicechange`/`track.onmute`/`onended` 감지 후 재획득, 수업 전 **마이크 테스트 모달**(장치명·음량 막대·dBFS 확인), 적응형 VAD(첫 0.5초 소음 실측 → `max(0.010, noise×3)` + 무음 시 1회 자동 재시도), 브라우저 음성인식 폴백 언어 선택(🌐 버튼)·자동 재시도
+- 💬 **v3.0 자유 대화·이름 영구 저장**: 로비 카드와 수업 화면 상단에 "💬 자유 대화" 칩을 상시 노출해 언제든 수업 밖 주제로 전환할 수 있고, 기본 프로필(지윤·채영·태영)도 ✏️ 버튼으로 이름을 바꿀 수 있습니다. 대화 중 이름을 정정하면(`correctedStudentName`) `store.settings.nameByProfile`에 영구 저장되어 다음 수업·로비·성적표에 계속 반영됩니다.
 
 - 🔁 **손 안 대는 자동 대화(Hands-free, 기본 ON)**: 선생님이 말을 마치면 마이크가 자동으로 켜지고, 말을 멈추면(무음 1.8초 감지) 녹음을 끝내 **Groq Whisper(`/api/stt`, 자동 언어 감지 + 이름 힌트 + 환각 필터)**로 정확히 받아 적어 이어서 대답합니다. 실패하거나 결과가 이상하면 Gemini 오디오 전사로 보조하고, 그래도 안 되면 브라우저 음성인식으로 자동 폴백
 - 🧠 **v2.1 진짜 대화 이해력**: 오늘 레슨 주제는 배경일 뿐, 학생이 **방금 한 말의 구체적 내용·의도·감정에 먼저 직접 반응**합니다. 이름을 정정하면 바로 사과하고 새 이름으로 부르며(`correctedStudentName`) 그 세션과 성적표에까지 새 이름을 씁니다. 한국어로 물어보면 먼저 끝까지 해결해 주고, 억지 칭찬(Good job!)은 쓰지 않습니다. 실시간 대화는 1순위 **Groq `openai/gpt-oss-120b`**(실측 0.5~2초대), 2순위 Gemini(`gemini-3.8-flash` → 바로 쓸 수 있는 `gemini-3.5-flash-lite` → 기타 · 과부하/타임아웃 모델은 30분 쿨다운)
@@ -210,13 +214,16 @@ public/images/teacher-*.png  선생님 실제 사진 4장 (emma / mia / lily / x
 render.yaml               Render Blueprint
 scripts/smoke-test.mjs    로컬 검증 (API·TTS·이미지 포함)
 scripts/llm-mock-test.mjs LLM 연동 계약 테스트 (키 불필요)
+scripts/live-mock-test.mjs Gemini Live 1 계약 테스트 (토큰·한도·폴백·WebRTC 중계, 키 불필요)
 ```
 
 ---
 
 ## 6. 개인정보 · 안전
 
-- API 키는 **서버에만** 있고 브라우저로 내려가지 않습니다.
+- API 키는 **서버에만** 있고 브라우저로 내려가지 않습니다. Gemini Live 은 서버가 만든 **interaction-scoped 단기 토큰(`auth_tokens/...`, 60분)** 만 WebRTC 연결에 쓰고 수업이 끝나면 폐기합니다.
+- Live 세션은 `store:false`(저장 안 함)로 요청하며, 일일 무료 한도(기본 20회, `LIVE_DAILY_LIMIT`)를 서버에서 세어 넘으면 429로 일반 턴제 모드 폴백을 안내합니다. (Render 무료 플랜은 15분 유휴 후 잠들 수 있고 재시작 시 메모리 카운터가 초기화되지만, Google의 하루 20세션 한도가 최종 방어선입니다 → 429 시 자동 폴백)
+- `/api/health?probe=live` 로 Render의 `GEMINI_API_KEY`로 실제 Live 세션·토큰이 발급되는지 진단할 수 있습니다(카운터 미증가, 토큰 전체 미노출).
 - 대화 내용은 **서버에 저장하지 않습니다**(요청 처리 후 바로 사라짐). 학습 기록(별점·발화 수)은 **그 기기 브라우저(localStorage)**에만 남습니다.
 - `ACCESS_PIN`을 설정하면 가족 외에는 수업을 시작할 수 없습니다.
 - IP당 요청 수를 제한해 무료 API 할당량이 하루에 소진되는 것을 막습니다.
