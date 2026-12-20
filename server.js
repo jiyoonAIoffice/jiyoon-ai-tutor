@@ -55,8 +55,19 @@ const STT_RATE_LIMIT_MAX = Number(process.env.STT_RATE_LIMIT_MAX) || 240;
 const STT_MODEL = (process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo').trim();
 const STT_MAX_BYTES = Number(process.env.STT_MAX_BYTES) || 6 * 1024 * 1024;
 
+// v3.0: Gemini Live 1 (실시간 전화영어) + 무료 시범 안전장치
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const LIVE_MODEL = (process.env.GEMINI_LIVE_MODEL || 'gemini-live-1').trim();
+const LIVE_VOICE_EN = (process.env.GEMINI_LIVE_VOICE_EN || 'Fola').trim();
+const LIVE_VOICE_ZH = (process.env.GEMINI_LIVE_VOICE_ZH || 'Fola').trim();
+const LIVE_THINKING_LEVEL = (process.env.GEMINI_LIVE_THINKING_LEVEL || 'minimal').trim();
+const LIVE_DAILY_LIMIT = Math.max(1, Number(process.env.LIVE_DAILY_LIMIT) || 20);
+const LIVE_TOKEN_TTL_MIN = Math.max(5, Number(process.env.LIVE_TOKEN_TTL_MIN) || 60);
+const LIVE_TIMEOUT_MS = Math.max(3000, Number(process.env.LIVE_TIMEOUT_MS) || 20000);
+const LIVE_RATE_LIMIT_MAX = Number(process.env.LIVE_RATE_LIMIT_MAX) || 40;
+
 const SERVICE = 'jiyoon-ai-tutor';
-const VERSION = '2.1.0';
+const VERSION = '3.0.0';
 const STARTED_AT = Date.now();
 
 // ---------------------------------------------------------------- 공통 도구
@@ -1629,6 +1640,377 @@ async function handleStt(req, res) {
   return res.json({ ok: false, fallback: true, reason: 'stt_failed', detail: errors.join(' | ').slice(0, 200) });
 }
 
+// ---------------------------------------------------------------- v3.0 Gemini Live 1 (실시간 전화영어)
+// 무료 티어 한도(하루 20세션, 태평양시간 자정 리셋)를 넘지 않도록 서버에서 세는 카운터.
+const liveUsage = { dayKey: '', count: 0, total: 0, lastError: '', lastErrorAt: 0 };
+const LIVE_RATE_LIMIT = makeRateLimiter(LIVE_RATE_LIMIT_MAX, new Map());
+
+function pacificDayKey(ms) {
+  const date = ms ? new Date(ms) : new Date();
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch (_) {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+function liveDayState() {
+  const key = pacificDayKey();
+  if (liveUsage.dayKey !== key) {
+    liveUsage.dayKey = key;
+    liveUsage.count = 0;
+  }
+  return liveUsage;
+}
+
+function nextPacificMidnightIso(nowMs) {
+  const base = nowMs || Date.now();
+  const key = pacificDayKey(base);
+  for (let m = 30; m <= 26 * 60; m += 30) {
+    const t = base + m * 60000;
+    if (pacificDayKey(t) !== key) {
+      let lo = t - 30 * 60000;
+      let hi = t;
+      while (hi - lo > 1000) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (pacificDayKey(mid) !== key) hi = mid;
+        else lo = mid;
+      }
+      return new Date(hi).toISOString();
+    }
+  }
+  return new Date(base + 24 * 3600 * 1000).toISOString();
+}
+
+function liveUsageSnapshot() {
+  const st = liveDayState();
+  const used = st.count;
+  const remaining = Math.max(0, LIVE_DAILY_LIMIT - used);
+  return {
+    day: st.dayKey,
+    used,
+    limit: LIVE_DAILY_LIMIT,
+    remaining,
+    resetAt: nextPacificMidnightIso(),
+    totalSessions: st.total,
+  };
+}
+
+/** 실시간 전화영어(Gemini Live 1)용 음성 대화 시스템 프롬프트 */
+function liveSystemPrompt({ language, level, lesson, studentName, teacherName }) {
+  const isZh = language === 'zh';
+  const target = isZh ? 'Mandarin Chinese (简体中文)' : 'American English';
+  const guide = LEVEL_GUIDE[level] || LEVEL_GUIDE[3];
+  const topic = lesson && lesson.title ? lesson.title : 'Free Talk';
+  const subtopic = lesson && lesson.subtitle ? lesson.subtitle : '';
+  const phrases = lesson && Array.isArray(lesson.phrases) && lesson.phrases.length
+    ? lesson.phrases.join(', ')
+    : '(free choice)';
+  const location = isZh ? 'Beijing' : 'Seattle';
+  const isFree = !lesson || lesson.id === 'free' || /free talk|자유/i.test(`${topic} ${subtopic}`);
+
+  return [
+    `You are ${teacherName}, a warm, real ${target} friend and tutor on a LIVE video/phone call with ${studentName}, a Korean learner (${guide.label}).`,
+    `This is a real-time phone-style conversation, so sound like a real person on a call — not a scripted drill bot, not a textbook.`,
+    ``,
+    `=== HOW YOU TALK ===`,
+    `- Speak in ${target}. Keep every turn to 1-3 short sentences (within the level limit: ${guide.sentence}). One idea per sentence.`,
+    `- No markdown, no lists, no emojis, no stage directions. Never say you are an AI or a language model. You live in ${location}.`,
+    `- No canned praise like "Good job!" or "Nice try!". React naturally ("Oh, really?", "I see.", "That sounds fun.").`,
+    `- Ask at most ONE short follow-up question when it feels natural. Vary your questions.`,
+    `- If the student interrupts or starts speaking while you talk, stop and listen immediately.`,
+    ``,
+    `=== RULE #1: RESPOND TO WHAT THE STUDENT JUST SAID ===`,
+    `- Read the student's last words and react to their SPECIFIC content, feeling and intention first.`,
+    `- If they ask a question, answer THAT first. If they change the topic, follow the new topic completely. If they ask for something (slower, explain, repeat, correct me), do exactly that.`,
+    `- NEVER drag the conversation back to the lesson theme or a prepared question. Use the theme only when it fits naturally.`,
+    ``,
+    `=== KOREAN MIXED SPEECH & CORRECTIONS ===`,
+    `- The student is Korean and may speak Korean, mix Korean with ${target}, or ask questions in Korean (for example "내 이름이 틀렸어요", "이게 무슨 뜻이에요?", "방금 뭐라고 했어요?", "천천히 말해 주세요", "그만하고 다른 얘기 하자").`,
+    `- Understand Korean fully and handle what they asked immediately. Then respond naturally in ${target}. When it helps, briefly say the ${target} expression they asked for and then continue the conversation.`,
+    `- Correct only real grammar or word-choice mistakes — gently, by naturally restating the better ${target} sentence once inside your reaction. Do not lecture about grammar unless the student asks.`,
+    `- If the student says their name is wrong or wants to be called something else, apologize naturally and use the new name from then on.`,
+    `- The live speech recognition may have small errors or mixed scripts. Ignore typos and punctuation; if it is truly unclear, say naturally that you did not catch it and ask them to say it again.`,
+    ``,
+    `=== LEVEL: ${guide.label} ===`,
+    `${guide.sentence} ${guide.detail}`,
+    ``,
+    `=== LESSON CONTEXT (only if the conversation naturally goes there) ===`,
+    `- Theme: ${topic}${subtopic ? ` — ${subtopic}` : ''}${isFree ? ' (Free Talk — the student can talk about anything they like. Just have a friendly free conversation.)' : ''}`,
+    `- Suggested expressions: ${phrases}`,
+    ``,
+    `=== CALL START ===`,
+    `When the call starts, greet ${studentName} warmly in ${target} as ${teacherName}, then either open the suggested theme in one easy question or ask what they want to talk about today.`,
+  ].join('\n');
+}
+
+/** Gemini 오류 응답을 앱이 폴백 판단에 쓸 수 있는 코드로 바꿉니다. */
+function liveErrorInfo(status, payload) {
+  const err = (payload && payload.error) || {};
+  const raw = String(err.message || `HTTP ${status}`);
+  const msg = raw.toLowerCase();
+  const statusText = String(err.status || '').toLowerCase();
+  let code = 'live_upstream_error';
+  let message = '실시간 전화영어 연결에 실패했어요. 일반 턴제 모드로 이어서 수업할게요.';
+  if (status === 401 || status === 403 || /api key not valid|api_key_invalid|permission_denied|unauthenticated/.test(msg)) {
+    if (/billing|paid|tier|not available|not enabled|upgrade/.test(msg)) {
+      code = 'live_tier_required';
+      message = '이 키로는 Gemini Live 1을 쓸 수 없어요(유료 등급 필요). 일반 턴제 모드로 이어서 수업할게요.';
+    } else {
+      code = 'live_auth_failed';
+      message = 'Gemini Live 인증에 실패했어요. Render의 GEMINI_API_KEY를 확인해 주세요. 지금은 일반 턴제 모드로 이어서 수업할게요.';
+    }
+  } else if (status === 429 || /resource_exhausted|rate_limit|quota|too many requests/.test(`${msg} ${statusText}`)) {
+    code = 'live_quota_exceeded';
+    message = '오늘 Gemini Live 무료 할당량을 다 썼어요. 내일 다시 시도하거나 지금은 일반 턴제 모드로 이어서 수업할게요.';
+  } else if (status === 404 || /not found|model.*not|unsupported/.test(msg)) {
+    code = 'live_model_unavailable';
+    message = `Gemini Live 모델(${LIVE_MODEL})을 지금 쓸 수 없어요. 일반 턴제 모드로 이어서 수업할게요.`;
+  } else if (/billing|paid|tier|upgrade/.test(`${msg} ${statusText}`)) {
+    code = 'live_tier_required';
+    message = '이 키로는 Gemini Live 1을 쓸 수 없어요(유료 등급 필요). 일반 턴제 모드로 이어서 수업할게요.';
+  } else if (status === 400) {
+    code = 'live_bad_request';
+    message = '실시간 전화영어 요청 형식이 맞지 않았어요. 일반 턴제 모드로 이어서 수업할게요.';
+  }
+  return { code, message, status, detail: scrub(raw).slice(0, 240) };
+}
+
+async function liveFetchJson(url, options, timeoutMs) {
+  const t = withTimeout(timeoutMs || LIVE_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { ...options, signal: t.signal });
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  } catch (err) {
+    const msg = err && err.name === 'AbortError' ? 'timeout' : (err && err.message) || 'network error';
+    return { res: null, data: null, error: msg };
+  } finally {
+    t.done();
+  }
+}
+
+/**
+ * Live Interactions 세션(interaction) 생성 + interaction-scoped auth_token 발급.
+ * 긴 수명의 GEMINI_API_KEY 는 서버에만 있고, 브라우저에는 짧은 auth_tokens/... 만 내려갑니다.
+ */
+async function createLiveSession(ctx) {
+  const isZh = ctx.language === 'zh';
+  const speech = [{ voice: isZh ? LIVE_VOICE_ZH : LIVE_VOICE_EN, language: isZh ? 'zh-CN' : 'en-US' }];
+  const system = liveSystemPrompt(ctx);
+  const baseBody = {
+    model: LIVE_MODEL,
+    store: false,
+    system_instruction: system,
+    generation_config: {
+      speech_config: speech,
+      audio_config: { vad_mode: 'auto' },
+    },
+  };
+  const thinking = String(LIVE_THINKING_LEVEL || '').toLowerCase();
+  if (['minimal', 'low', 'medium', 'high'].includes(thinking)) {
+    baseBody.generation_config.thinking_level = thinking;
+  }
+
+  const attempts = [];
+  let interactionId = '';
+  const bodies = [baseBody];
+  if (baseBody.generation_config.thinking_level) {
+    // thinking_level 을 거부하는 경우(모델/스펙 차이)엔 빼고 한 번 더 시도
+    const light = JSON.parse(JSON.stringify(baseBody));
+    delete light.generation_config.thinking_level;
+    bodies.push(light);
+  }
+  for (const body of bodies) {
+    const t0 = Date.now();
+    const { res, data, error } = await liveFetchJson(`${GEMINI_API_BASE}/interactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify(body),
+    });
+    if (res && res.ok && data && data.id) {
+      interactionId = String(data.id);
+      break;
+    }
+    const info = res ? liveErrorInfo(res.status, data) : { code: 'live_network_error', message: 'Gemini Live 서버에 연결하지 못했어요. 일반 턴제 모드로 이어서 수업할게요.', status: 0, detail: scrub(error) };
+    attempts.push(`${info.code}:${info.detail} (${Date.now() - t0}ms)`);
+    if (res && res.status === 400 && /thinking/i.test(info.detail) && bodies.indexOf(body) < bodies.length - 1) continue;
+    return { ok: false, info, attempts };
+  }
+  if (!interactionId) {
+    return { ok: false, info: { code: 'live_upstream_error', message: '실시간 전화영어 세션을 만들지 못했어요. 일반 턴제 모드로 이어서 수업할게요.', status: 502, detail: attempts.join(' | ') }, attempts };
+  }
+
+  // interaction-scoped 단기 토큰 발급
+  const expireTime = new Date(Date.now() + LIVE_TOKEN_TTL_MIN * 60000).toISOString();
+  const tokenRes = await liveFetchJson(`${GEMINI_API_BASE}/interactions/${encodeURIComponent(interactionId)}/auth_tokens`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+    body: JSON.stringify({ expire_time: expireTime }),
+  });
+  if (!tokenRes.res || !tokenRes.res.ok) {
+    const info = tokenRes.res
+      ? liveErrorInfo(tokenRes.res.status, tokenRes.data)
+      : { code: 'live_network_error', message: 'Gemini Live 토큰 서버에 연결하지 못했어요. 일반 턴제 모드로 이어서 수업할게요.', status: 0, detail: scrub(tokenRes.error) };
+    attempts.push(`auth_token:${info.detail}`);
+    return { ok: false, info, attempts };
+  }
+  const token = tokenRes.data && (tokenRes.data.auth_token || tokenRes.data.authToken || tokenRes.data.token);
+  if (!token) {
+    return { ok: false, info: { code: 'live_token_missing', message: '실시간 전화영어 토큰을 발급받지 못했어요. 일반 턴제 모드로 이어서 수업할게요.', status: 502, detail: 'auth_token missing' }, attempts };
+  }
+  return {
+    ok: true,
+    interactionId,
+    authToken: String(token),
+    expiresAt: (tokenRes.data && (tokenRes.data.expires_at || tokenRes.data.expiresAt)) || expireTime,
+    model: LIVE_MODEL,
+    voice: speech[0].voice,
+    language: speech[0].language,
+  };
+}
+
+async function handleLiveToken(req, res) {
+  const body = req.body || {};
+  const language = body.language === 'zh' ? 'zh' : body.language === 'en' ? 'en' : '';
+  if (!language) {
+    return res.status(400).json({ ok: false, error: 'bad_language', fallback: true, message: 'language는 en 또는 zh 여야 합니다.' });
+  }
+  if (!GEMINI_API_KEY) {
+    return res.status(503).json({
+      ok: false,
+      error: 'live_not_configured',
+      fallback: true,
+      message: 'GEMINI_API_KEY가 설정되지 않아 실시간 전화영어를 바로 켤 수 없어요. 일반 턴제 모드로 수업할게요.',
+    });
+  }
+  const usage = liveDayState();
+  if (usage.count >= LIVE_DAILY_LIMIT) {
+    const snap = liveUsageSnapshot();
+    return res.status(429).json({
+      ok: false,
+      error: 'live_daily_limit',
+      fallback: true,
+      used: snap.used,
+      limit: snap.limit,
+      remaining: 0,
+      resetAt: snap.resetAt,
+      message: `오늘 무료 실시간 전화영어 횟수(${snap.limit}회)를 다 썼어요. 일반 턴제 모드로 이어서 수업할게요. 내일 이 시간(약 ${new Date(snap.resetAt).toLocaleString('ko-KR', { hour: '2-digit', minute: '2-digit' })}) 이후 다시 채워져요.`,
+    });
+  }
+
+  const level = Math.min(5, Math.max(1, Number(body.level) || 3));
+  const studentName = cleanText(body.studentName, 24) || '학생';
+  const teacherName = cleanText(body.teacherName, 32) || (language === 'zh' ? 'Xiaomei (小美老师)' : 'Teacher Mia');
+  const lessonRaw = body.lesson && typeof body.lesson === 'object' ? body.lesson : null;
+  const lesson = lessonRaw
+    ? {
+        id: cleanText(lessonRaw.id, 24),
+        title: cleanText(lessonRaw.title, 80),
+        subtitle: cleanText(lessonRaw.subtitle, 120),
+        phrases: Array.isArray(lessonRaw.phrases) ? lessonRaw.phrases.slice(0, 8).map((p) => cleanText(p, 40)).filter(Boolean) : [],
+      }
+    : null;
+
+  const out = await createLiveSession({ language, level, lesson, studentName, teacherName });
+  if (!out.ok) {
+    usage.lastError = out.info.code;
+    usage.lastErrorAt = Date.now();
+    console.warn('[live/token]', out.info.code, out.info.detail);
+    const http = out.info.code === 'live_quota_exceeded' ? 429 : out.info.code === 'live_auth_failed' || out.info.code === 'live_tier_required' ? 403 : 502;
+    return res.status(http).json({
+      ok: false,
+      error: out.info.code,
+      fallback: true,
+      status: out.info.status,
+      detail: out.info.detail,
+      attempts: out.attempts,
+      message: out.info.message,
+    });
+  }
+
+  usage.count += 1;
+  usage.total += 1;
+  usage.lastError = '';
+  usage.lastErrorAt = 0;
+  const snap = liveUsageSnapshot();
+  console.log(`[live/token] ok model=${out.model} used=${snap.used}/${snap.limit}`);
+  return res.json({
+    ok: true,
+    interactionId: out.interactionId,
+    authToken: out.authToken,
+    expiresAt: out.expiresAt,
+    model: out.model,
+    voice: out.voice,
+    speechLanguage: out.language,
+    used: snap.used,
+    limit: snap.limit,
+    remaining: snap.remaining,
+    resetAt: snap.resetAt,
+  });
+}
+
+/** 브라우저 WebRTC SDP offer 를 Google Live Interactions :webrtc 로 중계합니다. */
+async function handleLiveWebRtc(req, res) {
+  const body = req.body || {};
+  const interactionId = String(body.interactionId || '').trim();
+  const authToken = String(body.authToken || '').trim();
+  const offerSdp = typeof body.offerSdp === 'string' ? body.offerSdp : '';
+  if (!/^[A-Za-z0-9_-]{4,160}$/.test(interactionId)) {
+    return res.status(400).json({ ok: false, error: 'bad_interaction_id', message: 'interactionId가 올바르지 않습니다.' });
+  }
+  if (!/^auth_tokens\/[0-9a-f]{16,}$/i.test(authToken)) {
+    return res.status(400).json({ ok: false, error: 'bad_auth_token', message: 'authToken 형식이 올바르지 않습니다.' });
+  }
+  if (!offerSdp || offerSdp.length < 20 || offerSdp.length > 60000) {
+    return res.status(400).json({ ok: false, error: 'bad_offer', message: 'SDP offer가 비어 있거나 너무 큽니다.' });
+  }
+  const { res: upRes, data, error } = await liveFetchJson(
+    `${GEMINI_API_BASE}/interactions/${encodeURIComponent(interactionId)}:webrtc`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': authToken },
+      body: JSON.stringify({ offer_sdp: offerSdp }),
+    },
+    LIVE_TIMEOUT_MS
+  );
+  if (!upRes) {
+    return res.status(502).json({ ok: false, error: 'live_webrtc_network', message: 'WebRTC 연결 서버에 닿지 못했어요.', detail: scrub(error) });
+  }
+  if (!upRes.ok) {
+    const info = liveErrorInfo(upRes.status, data);
+    return res.status(upRes.status === 429 ? 429 : 502).json({ ok: false, error: info.code, status: upRes.status, detail: info.detail, message: info.message });
+  }
+  const answerSdp = data && (data.answer_sdp || data.answerSdp);
+  if (!answerSdp) {
+    return res.status(502).json({ ok: false, error: 'live_webrtc_no_answer', message: 'WebRTC 응답(SDP answer)이 비어 있어요.' });
+  }
+  return res.json({ ok: true, answerSdp });
+}
+
+/** 수업 종료 시 단기 토큰을 폐기합니다(실패해도 무시). */
+async function handleLiveEnd(req, res) {
+  const body = req.body || {};
+  const interactionId = String(body.interactionId || '').trim();
+  const authToken = String(body.authToken || '').trim();
+  const suffix = authToken.replace(/^auth_tokens\//i, '');
+  if (GEMINI_API_KEY && /^[A-Za-z0-9_-]{4,160}$/.test(interactionId) && /^[0-9a-f]{16,}$/i.test(suffix)) {
+    try {
+      await liveFetchJson(
+        `${GEMINI_API_BASE}/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
+        { method: 'DELETE', headers: { 'x-goog-api-key': GEMINI_API_KEY } },
+        Math.min(LIVE_TIMEOUT_MS, 6000)
+      );
+    } catch (_e) { /* 무시 */ }
+  }
+  return res.json({ ok: true });
+}
+
 // ---------------------------------------------------------------- API 라우트
 app.get('/api/health', async (req, res) => {
   const payload = {
@@ -1658,12 +2040,49 @@ app.get('/api/health', async (req, res) => {
       maxBytes: STT_MAX_BYTES,
     },
     report: { available: true, fallback: 'heuristic' },
+    live: {
+      configured: Boolean(GEMINI_API_KEY),
+      model: LIVE_MODEL,
+      transport: 'webrtc',
+      tokenTtlMin: LIVE_TOKEN_TTL_MIN,
+      voice: { en: LIVE_VOICE_EN, zh: LIVE_VOICE_ZH },
+      ...liveUsageSnapshot(),
+      lastError: liveUsage.lastError || '',
+    },
   };
 
   const probeMode = String(req.query.probe || '');
   if (probeMode) {
     const probe = { attempted: false, ok: false, provider: null, tried: [], message: '' };
-    if (probeMode === 'groq') {
+    if (probeMode === 'live') {
+      if (GEMINI_API_KEY) {
+        probe.attempted = true;
+        const t0 = Date.now();
+        const out = await createLiveSession({
+          language: req.query.language === 'zh' ? 'zh' : 'en',
+          level: 3,
+          lesson: { id: 'free', title: 'Free Talk', subtitle: '자유 대화', phrases: [] },
+          studentName: 'Jiyoon',
+          teacherName: 'Teacher Mia',
+        });
+        probe.ms = Date.now() - t0;
+        if (out.ok) {
+          probe.ok = true;
+          probe.provider = `gemini-live:${out.model}`;
+          probe.interactionId = out.interactionId;
+          probe.authTokenPrefix = String(out.authToken).slice(0, 18);
+          probe.expiresAt = out.expiresAt;
+          probe.message = 'Gemini Live 세션·토큰 발급 정상 (일일 카운터에는 넣지 않음)';
+        } else {
+          probe.error = out.info.code;
+          probe.detail = out.info.detail;
+          probe.attempts = out.attempts;
+          probe.message = out.info.message;
+        }
+      } else {
+        probe.message = 'GEMINI_API_KEY가 없습니다.';
+      }
+    } else if (probeMode === 'groq') {
       if (GROQ_API_KEY) {
         probe.attempted = true;
         const t0 = Date.now();
@@ -1752,6 +2171,24 @@ app.get('/api/tts', ttsRateLimit, handleTts);
 app.post('/api/tts', ttsRateLimit, handleTts);
 
 app.post('/api/stt', requirePin, sttRateLimit, handleStt);
+
+// v3.0 실시간 전화영어(Gemini Live 1) 라우트
+app.get('/api/live/status', (req, res) => {
+  const snap = liveUsageSnapshot();
+  res.json({
+    ok: true,
+    available: Boolean(GEMINI_API_KEY),
+    model: LIVE_MODEL,
+    transport: 'webrtc',
+    voice: { en: LIVE_VOICE_EN, zh: LIVE_VOICE_ZH },
+    ...snap,
+    lastError: liveUsage.lastError || '',
+    lastErrorAt: liveUsage.lastErrorAt || 0,
+  });
+});
+app.post('/api/live/token', requirePin, LIVE_RATE_LIMIT, handleLiveToken);
+app.post('/api/live/webrtc', requirePin, LIVE_RATE_LIMIT, handleLiveWebRtc);
+app.post('/api/live/end', requirePin, handleLiveEnd);
 
 app.post('/api/chat', requirePin, rateLimit, async (req, res) => {
   const body = req.body || {};
@@ -1981,6 +2418,7 @@ const server = app.listen(PORT, () => {
   const status = [
     `listening on http://localhost:${PORT}`,
     GEMINI_API_KEY ? `gemini(${DEFAULT_GEMINI_MODEL})` : 'gemini(키 없음)',
+    GEMINI_API_KEY ? `live(${LIVE_MODEL} · ${LIVE_DAILY_LIMIT}회/일)` : 'live(키 없음)',
     GROQ_API_KEY ? `groq(${GROQ_MODEL})` : 'groq(키 없음)',
     PIN_REQUIRED ? 'PIN 사용' : 'PIN 없음',
   ].join(' · ');

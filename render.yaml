@@ -18,6 +18,11 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.8-flash
+      # 1-1) v3.0 실시간 전화영어(Gemini Live 1) — 필요할 때만 바꾸면 됩니다(기본값 사용 가능)
+      - key: GEMINI_LIVE_MODEL
+        value: gemini-live-1
+      - key: LIVE_DAILY_LIMIT
+        value: "20"
       # 2) Groq 폴백 (무료) — Gemini가 실패하거나 키가 없을 때 사용
       - key: GROQ_API_KEY
         sync: false
